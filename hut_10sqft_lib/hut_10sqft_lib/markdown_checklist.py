@@ -320,11 +320,15 @@ def _sort_daily_blocks(
     """Sort daily blocks in ascending chronological order, handling Dec->Jan wrap."""
     if not blocks:
         return blocks
-    months = [dk[0] for dk, _, _ in blocks]
-    wraps_year = max(months) - min(months) > 6
+    months = {dk[0] for dk, _, _ in blocks}
+    wraps_year = (
+        any(m >= 11 for m in months)
+        and any(m <= 2 for m in months)
+        and all(m >= 11 or m <= 2 for m in months)
+    )
     return sorted(
         blocks,
-        key=lambda b: (1 if wraps_year and b[0][0] <= 6 else 0, b[0][0], b[0][1]),
+        key=lambda b: (1 if wraps_year and b[0][0] <= 2 else 0, b[0][0], b[0][1]),
     )
 
 
