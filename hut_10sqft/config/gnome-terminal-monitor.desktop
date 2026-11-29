@@ -2,7 +2,7 @@
 Type=Application
 Name=Monitor Terminal
 Comment=Open 93x41 terminal with tmux running nvidia-smi and nethogs
-Exec=gnome-terminal --geometry=93x41 -- bash -c 'tmux new-session -d -s monitor "nvidia-smi -l 5" \; split-window -v -t monitor "sudo nethogs wlp0s20f3" \; attach -t monitor'
+Exec=gnome-terminal --geometry=93x41 -- bash -c "tmux has-session -t monitor 2>/dev/null || { tmux new-session -d -s monitor 'nvidia-smi -l 5' && tmux split-window -v -t monitor 'sudo nethogs wlp0s20f3'; }; exec tmux attach -t monitor"
 Hidden=false
 NoDisplay=false
 X-GNOME-Autostart-enabled=true
