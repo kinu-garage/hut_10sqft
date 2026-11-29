@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Arrange Startup Windows
+Comment=Position Clocks, System Monitor, and Monitor Terminal at startup on p16s
+Exec=bash -c "$HOME/.local/bin/arrange-startup-windows_p16s.sh"
+Hidden=false
+NoDisplay=false
+X-GNOME-Autostart-enabled=true

@@ -194,7 +194,68 @@ def test_ubuntu_setup_configs_monitor_terminal_p16s_only(tmp_path, monkeypatch):
             str(tmp_path / ".config" / "autostart" / "gterm-monitoring-1.desktop"),
             False,
         )
+        arrange_desktop_call = (
+            str(tmp_path / "conf" / "arrange-startup-windows.desktop"),
+            str(tmp_path / ".config" / "autostart" / "arrange-startup-windows.desktop"),
+            False,
+        )
+        arrange_script_call = (
+            str(tmp_path / "exec" / "arrange-startup-windows_p16s.sh"),
+            str(tmp_path / ".local" / "bin" / "arrange-startup-windows_p16s.sh"),
+            False,
+        )
         assert (monitor_call in calls) is expected_present
+        assert (arrange_desktop_call in calls) is expected_present
+        assert (arrange_script_call in calls) is expected_present
+
+
+def test_arrange_startup_windows_p16s_positions_targets_and_ignores_helpers(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    xdotool_log = tmp_path / "xdotool.log"
+
+    fake_xwininfo = bin_dir / "xwininfo"
+    fake_xwininfo.write_text(
+        "#!/bin/sh\n"
+        "cat <<'EOF'\n"
+        '     0x2a0000a "n130s@130s-p16s-4: ~": ("gnome-terminal-server" "Gnome-terminal")  2160x3840+3840+0  +3840+0\n'
+        '     0x2a00049 "Monitor Terminal": ("gnome-terminal-server" "Gnome-terminal")  996x1003+100+100  +100+100\n'
+        '     0x1e00004 "System Monitor": ("gnome-system-monitor" "gnome-system-monitor")  742x1022+200+200  +200+200\n'
+        '     0x2200004 "Clocks": ("org.gnome.clocks" "org.gnome.clocks")  912x430+300+300  +300+300\n'
+        '     0x1e00002 "System Monitor": ("" "")  1x1+0+0  +0+0\n'
+        '     0x2200002 "Clocks": ("org.gnome.clocks" "org.gnome.clocks")  1x1+0+0  +0+0\n'
+        '     0x2a00002 "Terminal": ()  10x10+-100+-100  +-100+-100\n'
+        "EOF\n",
+        encoding="utf-8",
+    )
+    fake_xwininfo.chmod(0o755)
+
+    fake_xdotool = bin_dir / "xdotool"
+    fake_xdotool.write_text(
+        f"#!/bin/sh\necho \"$*\" >> '{xdotool_log}'\n",
+        encoding="utf-8",
+    )
+    fake_xdotool.chmod(0o755)
+
+    test_dir = os.path.dirname(os.path.abspath(__file__))
+    script_path = os.path.normpath(os.path.join(test_dir, "..", "exec", "arrange-startup-windows_p16s.sh"))
+    env = os.environ.copy()
+    env["DISPLAY"] = ":1"
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["ARRANGE_TIMEOUT_SEC"] = "1"
+    env["ARRANGE_POLL_SEC"] = "0.05"
+
+    res = subprocess.run([script_path], env=env, capture_output=True, text=True, timeout=5)
+    assert res.returncode == 0
+    cmds = xdotool_log.read_text(encoding="utf-8").splitlines()
+
+    assert "windowmove 0x2200004 6 1657" in cmds
+    assert "windowsize 0x2200004 912 430" in cmds
+    assert "windowmove 0x1e00004 16 2880" in cmds
+    assert "windowsize 0x1e00004 742 1022" in cmds
+    assert "windowmove 0x2a00049 40 2008" in cmds
+    assert "windowsize 0x2a00049 996 1003" in cmds
+    assert not any("0x2a0000a" in c or "0x1e00002" in c or "0x2200002" in c or "0x2a00002" in c for c in cmds)
 
 
 def test_ubuntu_setup_configs_no_recursion(tmp_path, monkeypatch):

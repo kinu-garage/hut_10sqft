@@ -389,6 +389,20 @@ class UbuntuOsSetup (DebianSetup):
                     is_symlink=True,
                 )
             )
+            self.setup_file(
+                ConfigDispatch(
+                    path_source=os.path.join(abs_path_confdir, "arrange-startup-windows.desktop"),
+                    path_dest=os.path.join(self._user_home_dir, ".config", "autostart", "arrange-startup-windows.desktop"),
+                    is_symlink=True,
+                )
+            )
+            self.setup_file(
+                ConfigDispatch(
+                    path_source=os.path.normpath(os.path.join(abs_path_confdir, "..", "exec", "arrange-startup-windows_p16s.sh")),
+                    path_dest=os.path.join(self._user_home_dir, ".local", "bin", "arrange-startup-windows_p16s.sh"),
+                    is_symlink=True,
+                )
+            )
         if not getattr(self._args_in, "skip_dropbox", False):
             path_dropbox_service = os.path.join(abs_path_confdir, "systemd", "user", "dropbox-swap-watchdog.service")
             if not os.path.exists(path_dropbox_service):
