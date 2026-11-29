@@ -381,6 +381,14 @@ class UbuntuOsSetup (DebianSetup):
             abs_path_confdir: str=ShellCapableOsSetup._PATH_DEFAULT_CONFIG_CONFDIR,
             abs_path_private_confdir: str=ShellCapableOsSetup._PATH_DEFAULT_PERMANENT_CONF_REPO):
         super().setup_configs(host_config, abs_path_confdir=abs_path_confdir, abs_path_private_confdir=abs_path_private_confdir)
+        if self.is_host_p16s(host_config):
+            self.setup_file(
+                ConfigDispatch(
+                    path_source=os.path.join(abs_path_confdir, "gterm-monitoring-1.desktop"),
+                    path_dest=os.path.join(self._user_home_dir, ".config", "autostart", "gterm-monitoring-1.desktop"),
+                    is_symlink=True,
+                )
+            )
         if not getattr(self._args_in, "skip_dropbox", False):
             path_dropbox_service = os.path.join(abs_path_confdir, "systemd", "user", "dropbox-swap-watchdog.service")
             if not os.path.exists(path_dropbox_service):

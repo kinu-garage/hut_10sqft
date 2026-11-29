@@ -561,10 +561,6 @@ class DebianSetup(ShellCapableOsSetup):
                 path_source=os.path.join(abs_path_confdir, "gnome-terminal.desktop"),
                 path_dest=os.path.join(self._user_home_dir, ".config", "autostart", "gnome-terminal.desktop"),
                 is_symlink=True),
-            ConfigDispatch(
-                path_source=os.path.join(abs_path_confdir, "gnome-terminal-monitor.desktop"),
-                path_dest=os.path.join(self._user_home_dir, ".config", "autostart", "gnome-terminal-monitor.desktop"),
-                is_symlink=True),
             ]
         for conf in pairs_conf_autostart:
             self.setup_file(conf)

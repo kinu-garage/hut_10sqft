@@ -163,6 +163,38 @@ def test_setup_configs_removes_old_autostart_symlink(tmp_path, monkeypatch):
 
     assert not path_autostart.exists()
     assert len(calls) > 0
+    assert (
+        str(tmp_path / "conf" / "gnome-terminal.desktop"),
+        str(tmp_path / ".config" / "autostart" / "gnome-terminal.desktop"),
+        False,
+    ) in calls
+    assert all("gterm-monitoring-1.desktop" not in src for src, _, _ in calls)
+
+
+def test_ubuntu_setup_configs_monitor_terminal_p16s_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(DebianSetup, "_setup_git", lambda self: None)
+    monkeypatch.setattr(UbuntuOsSetup, "ubuntu_desktop_cleanup", lambda self: None)
+    monkeypatch.setattr(UbuntuOsSetup, "_patch_nvidia_sleep_script", lambda self, *a, **kw: None)
+    monkeypatch.setattr(OsUtil, "subproc_bash", staticmethod(lambda *a, **kw: ("", "", 0)))
+
+    for hostname, expected_present in [("130s-p16s", True), ("other-host", False)]:
+        args = argparse.Namespace(hostname=hostname, skip_setup_docker=True, skip_dropbox=True, user_id="test-user")
+        setup = UbuntuOsSetup(args_in=args)
+        setup._os_name = "ubuntu"
+        setup._user_home_dir = str(tmp_path)
+
+        calls = []
+        monkeypatch.setattr(setup, "setup_file", lambda conf, overwrite=False: calls.append((conf.path_source, conf.path_dest, overwrite)))
+
+        host_config = HostConf(hostname, "bashrc_130s-p16s", "emacs_130s-p16s.el", "id_rsa_130s-p16s", "id_rsa_130s-p16s.pub")
+        setup.setup_configs(host_config=host_config, abs_path_confdir=str(tmp_path / "conf"), abs_path_private_confdir=str(tmp_path / "private"))
+
+        monitor_call = (
+            str(tmp_path / "conf" / "gterm-monitoring-1.desktop"),
+            str(tmp_path / ".config" / "autostart" / "gterm-monitoring-1.desktop"),
+            False,
+        )
+        assert (monitor_call in calls) is expected_present
 
 
 def test_ubuntu_setup_configs_no_recursion(tmp_path, monkeypatch):
