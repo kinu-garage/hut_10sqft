@@ -386,6 +386,32 @@ class TestMarkdownChecklist(unittest.TestCase):
         )
         self.assertEqual(updated, expected)
 
+    def test_merge_daily_section_same_year_span_longer_than_six_months(self):
+        tag = "<!-- gcal -->"
+        original_body = (
+            "### Daily\n"
+            "- 10/1 Thu\n"
+            "   - [ ] Fall event\n"
+            "- 3/1 Sun\n"
+            "   - [ ] Spring event\n"
+        )
+        daily_lines = [
+            "- 6/15 Mon",
+            "   - [ ] Summer event",
+        ]
+
+        updated = merge_daily_section(original_body, daily_lines, managed_tag=tag)
+        expected = (
+            "### Daily\n"
+            "- 3/1 Sun\n"
+            "   - [ ] Spring event\n"
+            "- 6/15 Mon\n"
+            f"   - [ ] Summer event {tag}\n"
+            "- 10/1 Thu\n"
+            "   - [ ] Fall event\n"
+        )
+        self.assertEqual(updated, expected)
+
 
 if __name__ == "__main__":
     unittest.main()
