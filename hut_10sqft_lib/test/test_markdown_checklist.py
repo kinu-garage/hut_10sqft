@@ -312,6 +312,80 @@ class TestMarkdownChecklist(unittest.TestCase):
         )
         self.assertEqual(second, updated)
 
+    def test_merge_daily_section_orders_dates_ascending_and_normalizes_padding(self):
+        tag = "<!-- gcal -->"
+        original_body = (
+            "### Daily\n"
+            "- 12/05 Sa\n"
+            "   - [ ] Manual fundraiser\n"
+            "- 12/12 Sa\n"
+            "   - [ ] JLSP\n"
+            "- 12/13 Su\n"
+            "   - [ ] Tournament\n\n"
+            "### Next Section\n"
+            "- Keep me\n"
+        )
+        daily_lines = [
+            "- 11/30 Mon",
+            "   - [ ] SSE: No School",
+            "- 12/1 Tue",
+            "   - [ ] SSE: End of Trimester 1",
+            "- 12/5 Sa",
+            "   - [ ] Calendar event on 12/5",
+        ]
+
+        updated = merge_daily_section(original_body, daily_lines, managed_tag=tag)
+        expected = (
+            "### Daily\n"
+            "- 11/30 Mon\n"
+            f"   - [ ] SSE: No School {tag}\n"
+            "- 12/1 Tue\n"
+            f"   - [ ] SSE: End of Trimester 1 {tag}\n"
+            "- 12/05 Sa\n"
+            "   - [ ] Manual fundraiser\n"
+            f"   - [ ] Calendar event on 12/5 {tag}\n"
+            "- 12/12 Sa\n"
+            "   - [ ] JLSP\n"
+            "- 12/13 Su\n"
+            "   - [ ] Tournament\n\n"
+            "### Next Section\n"
+            "- Keep me\n"
+        )
+        self.assertEqual(updated, expected)
+        self.assertEqual(merge_daily_section(updated, daily_lines, managed_tag=tag), updated)
+
+    def test_merge_daily_section_reorders_existing_out_of_order_and_wraps_year(self):
+        tag = "<!-- gcal -->"
+        original_body = (
+            "### Daily\n"
+            "- 1/3 Sat\n"
+            "   - [ ] New Year weekend\n"
+            "- 12/29 Mon\n"
+            f"   - [ ] Year-end errand {tag}\n"
+            "- 1/1 Thu\n"
+            "   - [ ] New Year's Day\n"
+        )
+        daily_lines = [
+            "- 12/29 Mon",
+            "   - [ ] Year-end errand",
+            "- 12/31 Wed",
+            "   - [ ] NYE",
+        ]
+
+        updated = merge_daily_section(original_body, daily_lines, managed_tag=tag)
+        expected = (
+            "### Daily\n"
+            "- 12/29 Mon\n"
+            f"   - [ ] Year-end errand {tag}\n"
+            "- 12/31 Wed\n"
+            f"   - [ ] NYE {tag}\n"
+            "- 1/1 Thu\n"
+            "   - [ ] New Year's Day\n"
+            "- 1/3 Sat\n"
+            "   - [ ] New Year weekend\n"
+        )
+        self.assertEqual(updated, expected)
+
 
 if __name__ == "__main__":
     unittest.main()

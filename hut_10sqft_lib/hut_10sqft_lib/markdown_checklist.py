@@ -308,6 +308,26 @@ def _parse_daily_blocks(
     return blocks
 
 
+def _parse_date_key(date_str: str) -> Tuple[int, int]:
+    """Parse an ``M/D`` string into an integer ``(month, day)`` tuple."""
+    month_str, day_str = date_str.split("/", 1)
+    return int(month_str), int(day_str)
+
+
+def _sort_daily_blocks(
+    blocks: List[Tuple[Tuple[int, int], str, List[str]]],
+) -> List[Tuple[Tuple[int, int], str, List[str]]]:
+    """Sort daily blocks in ascending chronological order, handling Dec->Jan wrap."""
+    if not blocks:
+        return blocks
+    months = [dk[0] for dk, _, _ in blocks]
+    wraps_year = max(months) - min(months) > 6
+    return sorted(
+        blocks,
+        key=lambda b: (1 if wraps_year and b[0][0] <= 6 else 0, b[0][0], b[0][1]),
+    )
+
+
 def merge_daily_section(
     original_body: str,
     daily_lines: List[str],
@@ -318,8 +338,10 @@ def merge_daily_section(
     """Merge date-grouped daily schedule lines into a markdown section without duplicates.
 
     Preserves existing checked (`- [x]`) items and manual entries under each date,
-    inserts only missing items under matching `- M/D` headers, and appends any
-    dates not yet present in the section.
+    inserts only missing items under matching `- M/D` headers (matching both
+    zero-padded and unpadded dates such as `12/05` and `12/5`), and keeps all
+    date blocks ordered in ascending chronological order (including year-boundary
+    wrap-around such as Dec -> Jan).
 
     When `managed_tag` (e.g. `<!-- gcal -->`) is provided:
     - Newly added items are suffixed with `managed_tag`.
@@ -348,7 +370,23 @@ def merge_daily_section(
     """
     if not daily_lines:
         return original_body or ""
-    tagged_all = [_tag_line(l, managed_tag) if re.match(r"^\s+[-*+]\s+", l) else l for l in daily_lines]
+
+    parsed_incoming = _parse_daily_blocks(daily_lines)
+    sorted_incoming = _sort_daily_blocks(
+        [
+            (
+                _parse_date_key(dk),
+                header_line,
+                [_tag_line(item, managed_tag) for item in cal_items],
+            )
+            for dk, header_line, cal_items in parsed_incoming
+        ]
+    )
+    tagged_all: List[str] = []
+    for _, header_line, tagged_items in sorted_incoming:
+        tagged_all.append(header_line)
+        tagged_all.extend(tagged_items)
+
     if not original_body or not original_body.strip():
         return update_section_body(
             original_body,
@@ -370,28 +408,47 @@ def merge_daily_section(
     date_re = re.compile(r"^\s*[-*+]\s+(\d{1,2}/\d{1,2})\b")
     section_lines = lines[sec_idx + 1 : end_idx]
 
-    date_starts: List[Tuple[str, int]] = []
+    trailing_blanks: List[str] = []
+    while section_lines and not section_lines[-1].strip():
+        trailing_blanks.append(section_lines.pop())
+    trailing_blanks.reverse()
+
+    date_starts: List[Tuple[Tuple[int, int], int]] = []
     for idx, line in enumerate(section_lines):
         m = date_re.match(line)
         if m:
-            date_starts.append((m.group(1), idx))
+            date_starts.append((_parse_date_key(m.group(1)), idx))
 
-    date_spans = {}
+    preamble = section_lines[: date_starts[0][1]] if date_starts else list(section_lines)
+    preamble = [l for l in preamble if not re.match(r"^\s*[-*+]\s+\[\s\]\s*$", l)]
+
+    blocks: List[Tuple[Tuple[int, int], str, List[str]]] = []
+    block_idx_by_key = {}
     for i, (dk, start_i) in enumerate(date_starts):
         end_i = date_starts[i + 1][1] if i + 1 < len(date_starts) else len(section_lines)
-        date_spans[dk] = (start_i, end_i)
+        header_line = section_lines[start_i]
+        block_body = section_lines[start_i + 1 : end_i]
+        if dk not in block_idx_by_key:
+            block_idx_by_key[dk] = len(blocks)
+            blocks.append((dk, header_line, block_body))
+        else:
+            existing_dk, existing_header, existing_body = blocks[block_idx_by_key[dk]]
+            blocks[block_idx_by_key[dk]] = (
+                existing_dk,
+                existing_header,
+                existing_body + block_body,
+            )
 
-    missing_date_lines: List[str] = []
-    # Track per-span replacements/insertions: (start_i, end_i, new_block_lines)
-    span_updates: List[Tuple[int, int, List[str]]] = []
-    for dk, header_line, cal_items in _parse_daily_blocks(daily_lines):
-        if dk not in date_spans:
-            missing_date_lines.append(header_line)
-            missing_date_lines.extend(_tag_line(item, managed_tag) for item in cal_items)
+    for dk_str, header_line, cal_items in parsed_incoming:
+        dk = _parse_date_key(dk_str)
+        if dk not in block_idx_by_key:
+            tagged_items = [_tag_line(item, managed_tag) for item in cal_items]
+            block_idx_by_key[dk] = len(blocks)
+            blocks.append((dk, header_line, tagged_items))
             continue
 
-        start_i, end_i = date_spans[dk]
-        block_body = section_lines[start_i + 1 : end_i]
+        b_idx = block_idx_by_key[dk]
+        _, existing_header, block_body = blocks[b_idx]
         cal_norms = {
             normalize_checklist_text(item, managed_tag=managed_tag)
             for item in cal_items
@@ -422,23 +479,18 @@ def merge_daily_section(
                 ins_i -= 1
             block_body = block_body[:ins_i] + to_add + block_body[ins_i:]
 
-        if block_body != section_lines[start_i + 1 : end_i]:
-            span_updates.append((start_i + 1, end_i, block_body))
+        blocks[b_idx] = (dk, existing_header, block_body)
 
-    for s_i, e_i, new_block in sorted(span_updates, key=lambda x: x[0], reverse=True):
-        section_lines = section_lines[:s_i] + new_block + section_lines[e_i:]
+    sorted_blocks = _sort_daily_blocks(blocks)
+    new_section_lines: List[str] = list(preamble)
+    for _, header_line, block_body in sorted_blocks:
+        new_section_lines.append(header_line)
+        new_section_lines.extend(block_body)
+    new_section_lines.extend(trailing_blanks)
 
-    merged_body = "\n".join(lines[: sec_idx + 1] + section_lines + lines[end_idx:])
+    merged_body = "\n".join(lines[: sec_idx + 1] + new_section_lines + lines[end_idx:])
     if original_body.endswith("\n") and not merged_body.endswith("\n"):
         merged_body += "\n"
-
-    if missing_date_lines:
-        merged_body = update_section_body(
-            merged_body,
-            missing_date_lines,
-            section_header_regex,
-            default_header=default_header,
-        )
     return merged_body
 
 
