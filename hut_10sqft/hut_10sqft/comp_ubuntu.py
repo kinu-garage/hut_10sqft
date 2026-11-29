@@ -25,6 +25,7 @@ class UbuntuOsSetup (DebianSetup):
         "ibus-el",
         "indicator-multiload",
         "lvm2",  # For handling external SATA SSD with LVM
+        "nethogs",
         "peek",
         "python-software-properties",  # From http://askubuntu.com/a/55960/24203 primarilly for Oracle Java for Eclipse
         "ptex-bin",
