@@ -55,7 +55,7 @@ def match_target(name: str, classes: str):
         return "clocks"
     if "gnome-system-monitor" in classes:
         return "system_monitor"
-    if "gnome-terminal-server" in classes and name in ("Monitor Terminal", "Terminal"):
+    if "gnome-terminal-server" in classes and name == "Monitor Terminal":
         return "monitor_terminal"
     return None
 
@@ -82,16 +82,20 @@ while len(done) < len(TARGETS):
         if key is None or key in done:
             continue
         geom = TARGETS[key]
-        res_m = subprocess.run(
-            ["xdotool", "windowmove", wid, str(geom["x"]), str(geom["y"])],
-            timeout=2,
-            stderr=subprocess.DEVNULL,
-        )
-        res_s = subprocess.run(
-            ["xdotool", "windowsize", wid, str(geom["w"]), str(geom["h"])],
-            timeout=2,
-            stderr=subprocess.DEVNULL,
-        )
+        try:
+            res_m = subprocess.run(
+                ["xdotool", "windowmove", wid, str(geom["x"]), str(geom["y"])],
+                timeout=2,
+                stderr=subprocess.DEVNULL,
+            )
+            res_s = subprocess.run(
+                ["xdotool", "windowsize", wid, str(geom["w"]), str(geom["h"])],
+                timeout=2,
+                stderr=subprocess.DEVNULL,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            print(f"Warning: failed to position {key} ({wid}): {exc}", file=sys.stderr)
+            continue
         if res_m.returncode == 0 and res_s.returncode == 0:
             done.add(key)
 
