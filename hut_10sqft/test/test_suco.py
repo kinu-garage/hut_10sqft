@@ -218,13 +218,14 @@ def test_arrange_startup_windows_p16s_positions_targets_and_ignores_helpers(tmp_
     fake_xwininfo.write_text(
         "#!/bin/sh\n"
         "cat <<'EOF'\n"
+        '     0x1e00002 "System Monitor": ("" "")  1x1+0+0  +0+0\n'
+        '     0x2200002 "Clocks": ("org.gnome.clocks" "org.gnome.clocks")  1x1+0+0  +0+0\n'
+        '     0x2a00002 "Monitor Terminal": ()  10x10+-100+-100  +-100+-100\n'
         '     0x2a0000a "n130s@130s-p16s-4: ~": ("gnome-terminal-server" "Gnome-terminal")  2160x3840+3840+0  +3840+0\n'
+        '     0x2a0000b "Terminal": ("gnome-terminal-server" "Gnome-terminal")  800x600+100+100  +100+100\n'
         '     0x2a00049 "Monitor Terminal": ("gnome-terminal-server" "Gnome-terminal")  996x1003+100+100  +100+100\n'
         '     0x1e00004 "System Monitor": ("gnome-system-monitor" "gnome-system-monitor")  742x1022+200+200  +200+200\n'
         '     0x2200004 "Clocks": ("org.gnome.clocks" "org.gnome.clocks")  912x430+300+300  +300+300\n'
-        '     0x1e00002 "System Monitor": ("" "")  1x1+0+0  +0+0\n'
-        '     0x2200002 "Clocks": ("org.gnome.clocks" "org.gnome.clocks")  1x1+0+0  +0+0\n'
-        '     0x2a00002 "Terminal": ()  10x10+-100+-100  +-100+-100\n'
         "EOF\n",
         encoding="utf-8",
     )
@@ -255,7 +256,7 @@ def test_arrange_startup_windows_p16s_positions_targets_and_ignores_helpers(tmp_
     assert "windowsize 0x1e00004 742 1022" in cmds
     assert "windowmove 0x2a00049 40 2008" in cmds
     assert "windowsize 0x2a00049 996 1003" in cmds
-    assert not any("0x2a0000a" in c or "0x1e00002" in c or "0x2200002" in c or "0x2a00002" in c for c in cmds)
+    assert not any("0x2a0000a" in c or "0x2a0000b" in c or "0x1e00002" in c or "0x2200002" in c or "0x2a00002" in c for c in cmds)
 
 
 def test_ubuntu_setup_configs_no_recursion(tmp_path, monkeypatch):
