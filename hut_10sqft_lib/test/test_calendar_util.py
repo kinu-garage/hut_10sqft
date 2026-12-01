@@ -20,6 +20,8 @@ from unittest.mock import MagicMock, patch
 from hut_10sqft_lib.calendar_util import (
     extract_occurrences_in_window,
     fetch_ical_content,
+    filter_daily_lines_by_weekday,
+    filter_schedule_occurrences,
     format_time_slug,
     parse_datetime_val,
     parse_ical_vevents,
@@ -793,6 +795,125 @@ class TestCalendarUtil(unittest.TestCase):
         # True zero-duration event must suppress duplicate end slug
         self.assertIn("5p Zero Alarm", daily_text)
         self.assertNotIn("5p-5p Zero Alarm", daily_text)
+
+    def test_filter_schedule_occurrences_weekday_afternoon_only(self):
+        tz = zoneinfo.ZoneInfo("America/New_York")
+        start_d = date(2026, 11, 30)  # Monday
+        end_d = date(2026, 12, 6)     # Sunday
+        occs = [
+            {
+                "cal_name": "0-Kids",
+                "summary": "Morning dropoff",
+                "start": datetime(2026, 12, 1, 7, 15, tzinfo=tz),
+                "end": datetime(2026, 12, 1, 7, 45, tzinfo=tz),
+                "is_all_day": False,
+                "multi_day": False,
+            },
+            {
+                "cal_name": "0-Kids",
+                "summary": "Early meeting",
+                "start": datetime(2026, 12, 1, 13, 59, tzinfo=tz),
+                "end": datetime(2026, 12, 1, 14, 30, tzinfo=tz),
+                "is_all_day": False,
+                "multi_day": False,
+            },
+            {
+                "cal_name": "0-Kids",
+                "summary": "Afternoon club",
+                "start": datetime(2026, 12, 1, 14, 0, tzinfo=tz),
+                "end": datetime(2026, 12, 1, 15, 0, tzinfo=tz),
+                "is_all_day": False,
+                "multi_day": False,
+            },
+            {
+                "cal_name": "0-Kids",
+                "summary": "No School",
+                "start": datetime(2026, 11, 30, 0, 0, tzinfo=tz),
+                "end": datetime(2026, 12, 1, 0, 0, tzinfo=tz),
+                "is_all_day": True,
+                "multi_day": False,
+            },
+            {
+                "cal_name": "0-Kids",
+                "summary": "Weekend recital",
+                "start": datetime(2026, 12, 6, 14, 0, tzinfo=tz),
+                "end": datetime(2026, 12, 6, 15, 30, tzinfo=tz),
+                "is_all_day": False,
+                "multi_day": False,
+            },
+            {
+                "cal_name": "1-Household",
+                "summary": "Saturday all-day",
+                "start": datetime(2026, 12, 5, 0, 0, tzinfo=tz),
+                "end": datetime(2026, 12, 6, 0, 0, tzinfo=tz),
+                "is_all_day": True,
+                "multi_day": False,
+            },
+            {
+                "cal_name": "1-Household",
+                "summary": "Weekend trip",
+                "start": datetime(2026, 12, 4, 0, 0, tzinfo=tz),
+                "end": datetime(2026, 12, 7, 0, 0, tzinfo=tz),
+                "is_all_day": True,
+                "multi_day": True,
+            },
+            {
+                "cal_name": "1-Household",
+                "summary": "Early carry-in",
+                "start": datetime(2026, 11, 29, 22, 0, tzinfo=tz),
+                "end": datetime(2026, 11, 30, 10, 0, tzinfo=tz),
+                "is_all_day": False,
+                "multi_day": False,
+            },
+            {
+                "cal_name": "1-Household",
+                "summary": "Afternoon carry-in",
+                "start": datetime(2026, 11, 29, 22, 0, tzinfo=tz),
+                "end": datetime(2026, 11, 30, 15, 0, tzinfo=tz),
+                "is_all_day": False,
+                "multi_day": False,
+            },
+        ]
+
+        filtered = filter_schedule_occurrences(
+            occs, start_d, end_d, min_hour=14, weekdays_only=True
+        )
+        self.assertEqual(
+            [o["summary"] for o in filtered],
+            ["Afternoon club", "No School", "Weekend trip", "Afternoon carry-in"],
+        )
+
+        unfiltered = filter_schedule_occurrences(occs, start_d, end_d)
+        self.assertEqual(len(unfiltered), len(occs))
+
+        with self.assertRaises(ValueError):
+            filter_schedule_occurrences(occs, start_d, end_d, min_hour=24)
+
+    def test_filter_daily_lines_by_weekday(self):
+        start_d = date(2026, 11, 30)
+        end_d = date(2026, 12, 6)
+        daily_lines = [
+            "- 11/30 Mon",
+            "   - [ ] 605p-650p Soccer",
+            "- 12/4 Fri",
+            "   - [ ] 3p-430p Basketball",
+            "- 12/5 Sat",
+            "   - [ ] 9a-10a Errand",
+            "- 12/6 Sun",
+        ]
+        self.assertEqual(
+            filter_daily_lines_by_weekday(daily_lines, start_d, end_d, weekdays_only=True),
+            [
+                "- 11/30 Mon",
+                "   - [ ] 605p-650p Soccer",
+                "- 12/4 Fri",
+                "   - [ ] 3p-430p Basketball",
+            ],
+        )
+        self.assertEqual(
+            filter_daily_lines_by_weekday(daily_lines, start_d, end_d, weekdays_only=False),
+            daily_lines,
+        )
 
 
 if __name__ == "__main__":

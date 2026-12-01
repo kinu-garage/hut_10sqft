@@ -43,8 +43,9 @@ Example target Markdown format (anonymized)::
        - [ ] 7a-8a @40z: Portland half
 """
 
+import json
 import re
-from typing import List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 
 def extract_section_bounds(
@@ -252,12 +253,23 @@ def update_section_body(
 def normalize_checklist_text(
     line: str, managed_tag: Optional[str] = None
 ) -> str:
-    """Normalize a markdown bullet/checklist line for duplicate comparison."""
+    """Normalize a markdown bullet/checklist line while ignoring user edits.
+
+    Strips bullet/checkbox prefixes, ``managed_tag``, HTML strikethrough
+    (``<s>``, ``<del>``), markdown strikethrough (``~~...~~``), markdown links
+    (keeping link label), bold/underscore markers, and ``:00``/``00`` minutes
+    in 12h time slugs (e.g. ``600p`` -> ``6p``).
+    """
     text = line.strip()
     if managed_tag:
         text = text.replace(managed_tag, "").strip()
-    stripped = re.sub(r"^\s*[-*+]\s+(?:\[[ xX]\]\s+)?", "", text)
-    return " ".join(stripped.split())
+    text = re.sub(r"^\s*[-*+]\s+(?:\[[ xX]\]\s+)?", "", text)
+    text = re.sub(r"</?(?:s|del)\b[^>]*>", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"~~(.*?)~~", r"\1", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"(\*\*|__)(.*?)\1", r"\2", text)
+    text = re.sub(r"\b(1[0-2]|[1-9])00([ap])\b", r"\1\2", text, flags=re.IGNORECASE)
+    return " ".join(text.split())
 
 
 def _tag_line(line: str, managed_tag: Optional[str]) -> str:
@@ -308,6 +320,12 @@ def _parse_daily_blocks(
     return blocks
 
 
+def _canonical_date_key(date_str: str) -> str:
+    """Normalize ``M/D`` date key (e.g. ``12/05`` -> ``12/5``)."""
+    month_num, day_num = _parse_date_key(date_str)
+    return f"{month_num}/{day_num}"
+
+
 def _parse_date_key(date_str: str) -> Tuple[int, int]:
     """Parse an ``M/D`` string into an integer ``(month, day)`` tuple."""
     month_str, day_str = date_str.split("/", 1)
@@ -332,91 +350,90 @@ def _sort_daily_blocks(
     )
 
 
-def merge_daily_section(
-    original_body: str,
-    daily_lines: List[str],
-    section_header_regex: str = r"Daily",
-    default_header: str = "## Daily",
-    managed_tag: Optional[str] = None,
-) -> str:
-    """Merge date-grouped daily schedule lines into a markdown section without duplicates.
+def _group_section_items(section_lines: List[str]) -> List[Tuple[str, List[str]]]:
+    """Group top-level bullets with their nested sub-bullets or continuation lines."""
+    bullet_re = re.compile(r"^(\s*)[-*+]\s+")
+    indents = [
+        len(m.group(1))
+        for line in section_lines
+        for m in [bullet_re.match(line)]
+        if m is not None
+    ]
+    min_indent = min(indents) if indents else 0
 
-    Preserves existing checked (`- [x]`) items and manual entries under each date,
-    inserts only missing items under matching `- M/D` headers (matching both
-    zero-padded and unpadded dates such as `12/05` and `12/5`), and keeps all
-    date blocks ordered in ascending chronological order (including year-boundary
-    wrap-around such as Dec -> Jan).
+    groups: List[Tuple[str, List[str]]] = []
+    in_item = False
+    for line in section_lines:
+        m = bullet_re.match(line)
+        if m and len(m.group(1)) <= min_indent:
+            groups.append((line, []))
+            in_item = True
+        elif not line.strip():
+            groups.append((line, []))
+            in_item = False
+        elif in_item:
+            groups[-1][1].append(line)
+        else:
+            groups.append((line, []))
+    return groups
 
-    When `managed_tag` (e.g. `<!-- gcal -->`) is provided:
-    - Newly added items are suffixed with `managed_tag`.
-    - Existing lines containing `managed_tag` under a synced date that are no
-      longer present in `daily_lines` for that date are pruned, while untagged
-      (manual) lines are always preserved.
 
-    Args:
-        original_body: Full markdown document text to update.
-        daily_lines: Rendered date headers and checklist items to merge.
-            Example input ``daily_lines``::
-               [
-                   "- 11/16 Mon",
-                   "   - [ ] 545p-615p Wiley swimming",
-                   "- 11/17 Tue",
-                   "- 11/21 Sat",
-                   "   - [ ] 7a-8a @40z: Portland half",
-                   "   - [ ] 9a-1230p: 2ndary school",
-               ]
-        section_header_regex: Regex to identify the target section header.
-        default_header: Default header to create if the section is not found.
-        managed_tag: Optional tag to mark and prune managed lines.
+def _should_keep_managed_group(
+    item_line: str,
+    child_lines: List[str],
+    active_norms: Set[str],
+    managed_tag: Optional[str],
+) -> bool:
+    """Return True if a grouped item should stay in the markdown section."""
+    if not managed_tag or managed_tag not in item_line:
+        return True
+    if normalize_checklist_text(item_line, managed_tag=managed_tag) in active_norms:
+        return True
+    if re.match(r"^\s*[-*+]\s+\[[xX]\]\s+", item_line):
+        return True
+    if any(c.strip() for c in child_lines):
+        return True
+    return False
 
-    Returns:
-        Updated markdown document string.
-    """
-    if not daily_lines:
-        return original_body or ""
 
-    parsed_incoming = _parse_daily_blocks(daily_lines)
-    sorted_incoming = _sort_daily_blocks(
-        [
-            (
-                _parse_date_key(dk),
-                header_line,
-                [_tag_line(item, managed_tag) for item in cal_items],
-            )
-            for dk, header_line, cal_items in parsed_incoming
-        ]
-    )
-    tagged_all: List[str] = []
-    for _, header_line, tagged_items in sorted_incoming:
-        tagged_all.append(header_line)
-        tagged_all.extend(tagged_items)
+def _prune_managed_section_lines(
+    section_lines: List[str],
+    active_norms: Set[str],
+    managed_tag: Optional[str],
+) -> List[str]:
+    """Prune stale unchecked managed lines without nested notes, keeping all else."""
+    if not managed_tag:
+        return list(section_lines)
+    kept: List[str] = []
+    for item_line, child_lines in _group_section_items(section_lines):
+        if _should_keep_managed_group(item_line, child_lines, active_norms, managed_tag):
+            kept.append(item_line)
+            kept.extend(child_lines)
+    return kept
 
-    if not original_body or not original_body.strip():
-        return update_section_body(
-            original_body,
-            tagged_all,
-            section_header_regex,
-            default_header=default_header,
-        )
 
-    lines = original_body.splitlines()
-    sec_idx, end_idx = extract_section_bounds(lines, section_header_regex)
-    if sec_idx is None:
-        return update_section_body(
-            original_body,
-            tagged_all,
-            section_header_regex,
-            default_header=default_header,
-        )
+def _filter_new_items(
+    candidate_lines: List[str],
+    existing_norms: Set[str],
+    prev_synced_norms: Set[str],
+    managed_tag: Optional[str],
+) -> List[str]:
+    """Select candidate lines not already present and not previously synced & deleted."""
+    to_add: List[str] = []
+    seen = set(existing_norms)
+    for item in candidate_lines:
+        norm = normalize_checklist_text(item, managed_tag=managed_tag)
+        if norm and norm not in seen and norm not in prev_synced_norms:
+            to_add.append(_tag_line(item, managed_tag))
+            seen.add(norm)
+    return to_add
 
+
+def _extract_existing_daily_blocks(
+    section_lines: List[str],
+) -> Tuple[List[str], List[Tuple[Tuple[int, int], str, List[str]]], Dict[Tuple[int, int], int]]:
+    """Split a Daily section into preamble lines and deduplicated date blocks."""
     date_re = re.compile(r"^\s*[-*+]\s+(\d{1,2}/\d{1,2})\b")
-    section_lines = lines[sec_idx + 1 : end_idx]
-
-    trailing_blanks: List[str] = []
-    while section_lines and not section_lines[-1].strip():
-        trailing_blanks.append(section_lines.pop())
-    trailing_blanks.reverse()
-
     date_starts: List[Tuple[Tuple[int, int], int]] = []
     for idx, line in enumerate(section_lines):
         m = date_re.match(line)
@@ -427,7 +444,7 @@ def merge_daily_section(
     preamble = [l for l in preamble if not re.match(r"^\s*[-*+]\s+\[\s\]\s*$", l)]
 
     blocks: List[Tuple[Tuple[int, int], str, List[str]]] = []
-    block_idx_by_key = {}
+    block_idx_by_key: Dict[Tuple[int, int], int] = {}
     for i, (dk, start_i) in enumerate(date_starts):
         end_i = date_starts[i + 1][1] if i + 1 < len(date_starts) else len(section_lines)
         header_line = section_lines[start_i]
@@ -442,52 +459,126 @@ def merge_daily_section(
                 existing_header,
                 existing_body + block_body,
             )
+    return preamble, blocks, block_idx_by_key
+
+
+def _merge_single_daily_block(
+    block_body: List[str],
+    cal_items: List[str],
+    prev_for_date: Set[str],
+    managed_tag: Optional[str],
+) -> List[str]:
+    """Prune stale managed items and append new items to a single date block."""
+    cal_norms = {
+        normalize_checklist_text(item, managed_tag=managed_tag)
+        for item in cal_items
+    } - {""}
+    kept_body = _prune_managed_section_lines(block_body, cal_norms, managed_tag)
+    existing_norms = {
+        normalize_checklist_text(l, managed_tag=managed_tag)
+        for l in kept_body
+        if l.strip()
+    } - {""}
+    to_add = _filter_new_items(cal_items, existing_norms, prev_for_date, managed_tag)
+    if to_add:
+        ins_i = len(kept_body)
+        while ins_i > 0 and not kept_body[ins_i - 1].strip():
+            ins_i -= 1
+        kept_body = kept_body[:ins_i] + to_add + kept_body[ins_i:]
+    return kept_body
+
+
+def merge_daily_section(
+    original_body: str,
+    daily_lines: List[str],
+    section_header_regex: str = r"Daily",
+    default_header: str = "## Daily",
+    managed_tag: Optional[str] = None,
+    previously_synced: Optional[Dict[str, Set[str]]] = None,
+) -> str:
+    """Merge date-grouped daily schedule lines into a markdown section without duplicates.
+
+    Preserves existing checked (`- [x]`) items, formatted/edited items, child
+    notes, and manual entries under each date, inserts only missing items under
+    matching `- M/D` headers (matching both zero-padded and unpadded dates such
+    as `12/05` and `12/5`), and keeps all date blocks ordered in ascending
+    chronological order (including year-boundary wrap-around such as Dec -> Jan).
+
+    When `managed_tag` (e.g. `<!-- gcal -->`) is provided:
+    - Newly added items are suffixed with `managed_tag`.
+    - Existing unchecked lines containing `managed_tag` without child notes
+      that are no longer present in `daily_lines` for that date are pruned,
+      while untagged (manual), checked, and note-bearing lines are preserved.
+
+    When `previously_synced` (mapping canonical ``M/D`` keys to sets of
+    normalized item texts) is provided, items in `previously_synced` that are
+    missing from the current section (i.e. manually deleted by the user) are
+    not re-added.
+    """
+    if not daily_lines:
+        return original_body or ""
+
+    parsed_incoming = _parse_daily_blocks(daily_lines)
+    prev_map = {
+        _canonical_date_key(k): set(v)
+        for k, v in (previously_synced or {}).items()
+    }
+
+    lines = (original_body or "").splitlines()
+    sec_idx, end_idx = (
+        extract_section_bounds(lines, section_header_regex)
+        if original_body and original_body.strip()
+        else (None, None)
+    )
+
+    if sec_idx is None:
+        incoming_blocks: List[Tuple[Tuple[int, int], str, List[str]]] = []
+        for dk_str, header_line, cal_items in parsed_incoming:
+            dk_key = _canonical_date_key(dk_str)
+            prev_for_date = prev_map.get(dk_key, set())
+            to_add = _filter_new_items(cal_items, set(), prev_for_date, managed_tag)
+            if to_add or dk_key not in prev_map:
+                incoming_blocks.append((_parse_date_key(dk_str), header_line, to_add))
+        if not incoming_blocks:
+            return original_body or ""
+        tagged_all: List[str] = []
+        for _, header_line, tagged_items in _sort_daily_blocks(incoming_blocks):
+            tagged_all.append(header_line)
+            tagged_all.extend(tagged_items)
+        return update_section_body(
+            original_body,
+            tagged_all,
+            section_header_regex,
+            default_header=default_header,
+        )
+
+    section_lines = lines[sec_idx + 1 : end_idx]
+    trailing_blanks: List[str] = []
+    while section_lines and not section_lines[-1].strip():
+        trailing_blanks.append(section_lines.pop())
+    trailing_blanks.reverse()
+
+    preamble, blocks, block_idx_by_key = _extract_existing_daily_blocks(section_lines)
 
     for dk_str, header_line, cal_items in parsed_incoming:
         dk = _parse_date_key(dk_str)
+        dk_key = _canonical_date_key(dk_str)
+        prev_for_date = prev_map.get(dk_key, set())
         if dk not in block_idx_by_key:
-            tagged_items = [_tag_line(item, managed_tag) for item in cal_items]
-            block_idx_by_key[dk] = len(blocks)
-            blocks.append((dk, header_line, tagged_items))
-            continue
+            to_add = _filter_new_items(cal_items, set(), prev_for_date, managed_tag)
+            if to_add or dk_key not in prev_map:
+                block_idx_by_key[dk] = len(blocks)
+                blocks.append((dk, header_line, to_add))
+        else:
+            b_idx = block_idx_by_key[dk]
+            _, existing_header, block_body = blocks[b_idx]
+            merged_block = _merge_single_daily_block(
+                block_body, cal_items, prev_for_date, managed_tag
+            )
+            blocks[b_idx] = (dk, existing_header, merged_block)
 
-        b_idx = block_idx_by_key[dk]
-        _, existing_header, block_body = blocks[b_idx]
-        cal_norms = {
-            normalize_checklist_text(item, managed_tag=managed_tag)
-            for item in cal_items
-        }
-        if managed_tag:
-            block_body = [
-                l
-                for l in block_body
-                if managed_tag not in l
-                or normalize_checklist_text(l, managed_tag=managed_tag) in cal_norms
-            ]
-
-        existing_norms = {
-            normalize_checklist_text(l, managed_tag=managed_tag)
-            for l in block_body
-            if l.strip()
-        }
-        to_add: List[str] = []
-        for item in cal_items:
-            norm = normalize_checklist_text(item, managed_tag=managed_tag)
-            if norm and norm not in existing_norms:
-                to_add.append(_tag_line(item, managed_tag))
-                existing_norms.add(norm)
-
-        if to_add:
-            ins_i = len(block_body)
-            while ins_i > 0 and not block_body[ins_i - 1].strip():
-                ins_i -= 1
-            block_body = block_body[:ins_i] + to_add + block_body[ins_i:]
-
-        blocks[b_idx] = (dk, existing_header, block_body)
-
-    sorted_blocks = _sort_daily_blocks(blocks)
     new_section_lines: List[str] = list(preamble)
-    for _, header_line, block_body in sorted_blocks:
+    for _, header_line, block_body in _sort_daily_blocks(blocks):
         new_section_lines.append(header_line)
         new_section_lines.extend(block_body)
     new_section_lines.extend(trailing_blanks)
@@ -504,24 +595,27 @@ def merge_section_unique_lines(
     section_header_regex: str,
     default_header: Optional[str] = None,
     managed_tag: Optional[str] = None,
+    previously_synced: Optional[Set[str]] = None,
 ) -> str:
     """Append candidate bullet lines to a section, skipping lines already present.
 
     When ``managed_tag`` is provided, newly appended lines are suffixed with
-    ``managed_tag`` and existing ``managed_tag`` lines in the section that are
-    no longer in ``candidate_lines`` are pruned.
+    ``managed_tag`` and existing unchecked ``managed_tag`` lines without nested
+    notes that are no longer in ``candidate_lines`` are pruned. Items present
+    in ``previously_synced`` are not re-added after manual deletion.
     """
     if not candidate_lines and not managed_tag:
         return original_body or ""
+    prev_set = set(previously_synced or set())
     lines = (original_body or "").splitlines()
     sec_idx, end_idx = extract_section_bounds(lines, section_header_regex)
     if sec_idx is None:
-        if not candidate_lines:
+        missing = _filter_new_items(candidate_lines, set(), prev_set, managed_tag)
+        if not missing:
             return original_body or ""
-        tagged = [_tag_line(l, managed_tag) for l in candidate_lines]
         return update_section_body(
             original_body,
-            tagged,
+            missing,
             section_header_regex,
             default_header=default_header,
         )
@@ -530,16 +624,8 @@ def merge_section_unique_lines(
     cand_norms = {
         normalize_checklist_text(l, managed_tag=managed_tag)
         for l in candidate_lines
-    }
-    if managed_tag:
-        pruned_section = [
-            l
-            for l in section_lines
-            if managed_tag not in l
-            or normalize_checklist_text(l, managed_tag=managed_tag) in cand_norms
-        ]
-    else:
-        pruned_section = section_lines
+    } - {""}
+    pruned_section = _prune_managed_section_lines(section_lines, cand_norms, managed_tag)
 
     working_body = original_body
     if pruned_section != section_lines:
@@ -553,12 +639,8 @@ def merge_section_unique_lines(
         normalize_checklist_text(l, managed_tag=managed_tag)
         for l in pruned_section
         if l.strip()
-    }
-    missing = [
-        _tag_line(l, managed_tag)
-        for l in candidate_lines
-        if normalize_checklist_text(l, managed_tag=managed_tag) not in existing_norms
-    ]
+    } - {""}
+    missing = _filter_new_items(candidate_lines, existing_norms, prev_set, managed_tag)
     if not missing:
         return working_body
     return update_section_body(
@@ -567,6 +649,144 @@ def merge_section_unique_lines(
         section_header_regex,
         default_header=default_header,
     )
+
+
+def _snapshot_regex(snapshot_tag: str) -> re.Pattern:
+    """Compile regex matching ``<!-- <snapshot_tag>: ... -->`` comments."""
+    return re.compile(
+        rf"<!--\s*{re.escape(snapshot_tag)}:\s*(.*?)\s*-->",
+        re.DOTALL,
+    )
+
+
+def extract_synced_snapshot(
+    body: str, snapshot_tag: str = "gcal-synced"
+) -> Dict[str, Any]:
+    """Extract previously synced schedule snapshot from a hidden HTML comment."""
+    empty: Dict[str, Any] = {"daily": {}, "notable": []}
+    if not body:
+        return empty
+    m = _snapshot_regex(snapshot_tag).search(body)
+    if not m:
+        return empty
+    try:
+        raw = json.loads(m.group(1))
+    except (ValueError, TypeError):
+        return empty
+    if not isinstance(raw, dict):
+        return empty
+
+    daily: Dict[str, List[str]] = {}
+    raw_daily = raw.get("daily")
+    if isinstance(raw_daily, dict):
+        for k, vals in raw_daily.items():
+            if not isinstance(k, str) or not isinstance(vals, list):
+                continue
+            try:
+                ck = _canonical_date_key(k)
+            except ValueError:
+                continue
+            cleaned = [v for v in vals if isinstance(v, str) and v]
+            if cleaned:
+                daily[ck] = sorted(set(daily.get(ck, []) + cleaned))
+
+    raw_notable = raw.get("notable")
+    notable = (
+        sorted({v for v in raw_notable if isinstance(v, str) and v})
+        if isinstance(raw_notable, list)
+        else []
+    )
+    return {"daily": daily, "notable": notable}
+
+
+def update_synced_snapshot(
+    body: str,
+    snapshot: Dict[str, Any],
+    snapshot_tag: str = "gcal-synced",
+) -> str:
+    """Persist hidden ``<!-- <snapshot_tag>: ... -->`` JSON snapshot in ``body``."""
+    payload = {
+        "daily": {
+            _canonical_date_key(k): sorted(set(v))
+            for k, v in sorted((snapshot.get("daily") or {}).items())
+            if v
+        },
+        "notable": sorted(set(snapshot.get("notable") or [])),
+    }
+    # Escape '--' so HTML comment parsing cannot terminate prematurely
+    payload_str = json.dumps(
+        payload, separators=(",", ":"), sort_keys=True, ensure_ascii=False
+    ).replace("--", r"\u002d\u002d")
+    tag = f"<!-- {snapshot_tag}: {payload_str} -->"
+
+    if not body or not body.strip():
+        return f"{tag}\n"
+    pat = _snapshot_regex(snapshot_tag)
+    if pat.search(body):
+        updated = pat.sub(lambda _m: tag, body, count=1)
+        if body.endswith("\n") and not updated.endswith("\n"):
+            updated += "\n"
+        return updated
+    return body.rstrip() + f"\n\n{tag}\n"
+
+
+def sync_schedule_sections(
+    current_body: str,
+    daily_lines: List[str],
+    notable_lines: List[str],
+    managed_tag: Optional[str] = "<!-- gcal -->",
+    snapshot_tag: str = "gcal-synced",
+    daily_section_regex: str = r"Daily",
+    daily_default_header: str = "## Daily",
+    notable_section_regex: str = r"Notable period",
+    notable_default_header: str = "## Notable period",
+) -> str:
+    """Merge Daily and Notable period sections while respecting manual deletions and edits."""
+    prev_snapshot = extract_synced_snapshot(current_body, snapshot_tag=snapshot_tag)
+    prev_daily = {
+        _canonical_date_key(k): set(v)
+        for k, v in prev_snapshot["daily"].items()
+    }
+    prev_notable = set(prev_snapshot["notable"])
+
+    updated_body = merge_daily_section(
+        current_body or "",
+        daily_lines,
+        section_header_regex=daily_section_regex,
+        default_header=daily_default_header,
+        managed_tag=managed_tag,
+        previously_synced=prev_daily,
+    )
+    updated_body = merge_section_unique_lines(
+        updated_body,
+        notable_lines,
+        notable_section_regex,
+        default_header=notable_default_header,
+        managed_tag=managed_tag,
+        previously_synced=prev_notable,
+    )
+
+    next_daily_snapshot = {k: list(v) for k, v in prev_snapshot["daily"].items()}
+    for dk_str, _, cal_items in _parse_daily_blocks(daily_lines):
+        dk_key = _canonical_date_key(dk_str)
+        cal_norms = {
+            normalize_checklist_text(item, managed_tag=managed_tag)
+            for item in cal_items
+        } - {""}
+        if cal_norms:
+            next_daily_snapshot[dk_key] = sorted(cal_norms)
+        else:
+            next_daily_snapshot.pop(dk_key, None)
+
+    cand_notable_norms = {
+        normalize_checklist_text(line, managed_tag=managed_tag)
+        for line in notable_lines
+    } - {""}
+    next_snapshot = {
+        "daily": next_daily_snapshot,
+        "notable": sorted(cand_notable_norms),
+    }
+    return update_synced_snapshot(updated_body, next_snapshot, snapshot_tag=snapshot_tag)
 
 
 def extract_issue_keys_from_bullet(

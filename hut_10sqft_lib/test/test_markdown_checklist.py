@@ -12,16 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import re
 import unittest
 
 from hut_10sqft_lib.markdown_checklist import (
     extract_checklist_items,
     extract_issue_keys_from_bullet,
     extract_section_bounds,
+    extract_synced_snapshot,
     filter_missing_items,
     merge_daily_section,
     merge_section_unique_lines,
+    normalize_checklist_text,
+    sync_schedule_sections,
     update_section_body,
+    update_synced_snapshot,
 )
 
 
@@ -411,6 +416,172 @@ class TestMarkdownChecklist(unittest.TestCase):
             "   - [ ] Fall event\n"
         )
         self.assertEqual(updated, expected)
+
+    def test_normalize_checklist_text_handles_edits_and_time_slugs(self):
+        tag = "<!-- gcal -->"
+        self.assertEqual(
+            normalize_checklist_text(
+                f"   - [x] <s>455p-530p Swim practice</s> {tag}", managed_tag=tag
+            ),
+            "455p-530p Swim practice",
+        )
+        self.assertEqual(
+            normalize_checklist_text(
+                f"   - [ ] <del>~~600p-730p **School**: [Movie Night](https://example.com)~~</del> {tag}",
+                managed_tag=tag,
+            ),
+            "6p-730p School: Movie Night",
+        )
+        self.assertEqual(
+            normalize_checklist_text("   - [ ] 6p-730p School: Movie Night"),
+            "6p-730p School: Movie Night",
+        )
+
+    def test_sync_schedule_sections_snapshot_prevents_resurrecting_deleted_items(self):
+        snap_re = re.compile(r"<!--\s*gcal-synced:.*?-->\n?", re.DOTALL)
+        base_body = (
+            "## Key milestone/focused areas\n"
+            "- [ ] #101 Project\n\n"
+            "### Daily\n"
+            "- 11/30 Mon\n"
+            "   - [ ] 605p-650p Martial Arts <!-- gcal -->\n"
+        )
+        daily_run1 = [
+            "- 11/30 Mon",
+            "   - [ ] 345p-430p Dinner prep",
+            "   - [ ] 6p-605p Pickup",
+            "   - [ ] 605p-650p Martial Arts",
+        ]
+
+        after_run1 = sync_schedule_sections(base_body, daily_run1, [])
+        self.assertIn("345p-430p Dinner prep <!-- gcal -->", after_run1)
+        self.assertIn("6p-605p Pickup <!-- gcal -->", after_run1)
+        self.assertIn("<!-- gcal-synced:", after_run1)
+
+        # Second run is an exact no-op
+        self.assertEqual(sync_schedule_sections(after_run1, daily_run1, []), after_run1)
+
+        # User manually deletes Dinner prep and Pickup from OP
+        after_manual_delete = "\n".join(
+            line
+            for line in after_run1.splitlines()
+            if line.startswith("<!-- gcal-synced:")
+            or ("Dinner prep" not in line and "Pickup" not in line)
+        ) + "\n"
+
+        # 3rd run adds brand-new event without resurrecting deleted ones
+        daily_run3 = daily_run1 + ["   - [ ] 7p-730p New event"]
+        after_run3 = sync_schedule_sections(after_manual_delete, daily_run3, [])
+        visible_run3 = snap_re.sub("", after_run3)
+        self.assertNotIn("Dinner prep", visible_run3)
+        self.assertNotIn("Pickup", visible_run3)
+        self.assertIn("7p-730p New event <!-- gcal -->", visible_run3)
+
+        # Event removed from calendar (unchecked, no child notes) is pruned
+        after_run4 = sync_schedule_sections(after_run3, daily_run1, [])
+        visible_run4 = snap_re.sub("", after_run4)
+        self.assertNotIn("7p-730p New event", visible_run4)
+
+    def test_sync_schedule_sections_preserves_other_week_snapshot_and_double_dash(self):
+        week1_daily = [
+            "- 11/30 Mon",
+            "   - [ ] 3p-4p Sync -- Planning",
+        ]
+        body1 = sync_schedule_sections("### Daily\n", week1_daily, [])
+        snap_match = re.search(r"<!--\s*gcal-synced:\s*(.*?)\s*-->", body1)
+        self.assertIsNotNone(snap_match)
+        self.assertNotIn("--", snap_match.group(1))
+        snap1 = extract_synced_snapshot(body1)
+        self.assertEqual(snap1["daily"]["11/30"], ["3p-4p Sync -- Planning"])
+
+        body1_deleted = body1.replace("   - [ ] 3p-4p Sync -- Planning <!-- gcal -->\n", "")
+        week2_daily = [
+            "- 12/7 Mon",
+            "   - [ ] 3p-4p Week 2 meeting",
+        ]
+        body2 = sync_schedule_sections(body1_deleted, week2_daily, [])
+        snap2 = extract_synced_snapshot(body2)
+        self.assertIn("11/30", snap2["daily"])
+        self.assertIn("12/7", snap2["daily"])
+
+        body3 = sync_schedule_sections(body2, week1_daily, [])
+        visible3 = re.sub(r"<!--\s*gcal-synced:.*?-->", "", body3)
+        self.assertNotIn("3p-4p Sync -- Planning", visible3)
+
+    def test_sync_schedule_sections_preserves_edits_child_notes_and_notable(self):
+        snap_re = re.compile(r"<!--\s*gcal-synced:.*?-->\n?", re.DOTALL)
+        original_op = (
+            "### Notable period\n"
+            "- 12/4 Fri – 12/6 Sun Family Trip <!-- gcal -->\n\n"
+            "### Daily\n"
+            "- 12/2 Wed\n"
+            "   - [ ] 600p-730p School: Movie Night <!-- gcal -->\n"
+            "      - Conflict note under Movie Night.\n"
+            "   - [ ] 605p-650p Martial Arts <!-- gcal -->\n"
+            "- 12/4 Fri\n"
+            "   - [x] <s>455p-530p Swim practice</s> <!-- gcal -->\n"
+            "      - Skip if leaving early.\n"
+            "- 12/6 Sun\n"
+            "   - [ ] 2p-330p [Ballet Show](https://example.com/1182) <!-- gcal -->\n"
+        )
+        daily_lines = [
+            "- 12/2 Wed",
+            "   - [ ] 6p-730p School: Movie Night",
+            "   - [ ] 605p-650p Martial Arts",
+            "- 12/4 Fri",
+            "   - [ ] 455p-530p Swim practice",
+        ]
+        notable_lines = ["- 12/4 Fri – 12/6 Sun Family Trip"]
+
+        updated = sync_schedule_sections(original_op, daily_lines, notable_lines)
+        visible = snap_re.sub("", updated)
+        self.assertEqual(visible.count("School: Movie Night"), 1)
+        self.assertIn(
+            "   - [ ] 600p-730p School: Movie Night <!-- gcal -->\n"
+            "      - Conflict note under Movie Night.",
+            visible,
+        )
+        self.assertEqual(visible.count("Swim practice"), 1)
+        self.assertIn(
+            "   - [x] <s>455p-530p Swim practice</s> <!-- gcal -->\n"
+            "      - Skip if leaving early.",
+            visible,
+        )
+        self.assertIn(
+            "   - [ ] 2p-330p [Ballet Show](https://example.com/1182) <!-- gcal -->",
+            visible,
+        )
+
+        # Checked or note-bearing gcal items stay even when removed from calendar
+        updated_removed = sync_schedule_sections(
+            updated, ["- 12/2 Wed", "- 12/4 Fri"], notable_lines
+        )
+        visible_removed = snap_re.sub("", updated_removed)
+        self.assertIn("Conflict note under Movie Night.", visible_removed)
+        self.assertIn("<s>455p-530p Swim practice</s>", visible_removed)
+        self.assertNotIn("605p-650p Martial Arts", visible_removed)
+
+        # Manually deleting Notable period item keeps it deleted
+        after_delete_notable = "\n".join(
+            l
+            for l in updated.splitlines()
+            if l.startswith("<!-- gcal-synced:") or "Family Trip" not in l
+        ) + "\n"
+        after_notable_resync = sync_schedule_sections(
+            after_delete_notable, daily_lines, notable_lines
+        )
+        self.assertNotIn("Family Trip", snap_re.sub("", after_notable_resync))
+
+    def test_update_synced_snapshot_replaces_existing_and_handles_empty(self):
+        empty_res = update_synced_snapshot("", {"daily": {}, "notable": []})
+        self.assertIn("<!-- gcal-synced:", empty_res)
+        replaced = update_synced_snapshot(
+            empty_res,
+            {"daily": {"12/01": ["3p Test"]}, "notable": ["Trip"]},
+        )
+        self.assertEqual(replaced.count("<!-- gcal-synced:"), 1)
+        parsed = extract_synced_snapshot(replaced)
+        self.assertEqual(parsed, {"daily": {"12/1": ["3p Test"]}, "notable": ["Trip"]})
 
 
 if __name__ == "__main__":
