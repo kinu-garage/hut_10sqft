@@ -16,7 +16,7 @@ import re
 import urllib.request
 import zoneinfo
 from datetime import date, datetime, time, timedelta
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from dateutil import rrule
 
@@ -402,3 +402,82 @@ def render_schedule_markdown(
                     daily_lines.append(f"   - [ ] {s_t}-{e_t} {title}")
 
     return notable_lines, daily_lines
+
+
+def filter_schedule_occurrences(
+    occurrences: List[Dict[str, Any]],
+    start_date: date,
+    end_date: date,
+    min_hour: Optional[int] = None,
+    weekdays_only: bool = False,
+) -> List[Dict[str, Any]]:
+    """Filter calendar occurrences by weekday and minimum start hour.
+
+    Multi-day occurrences (rendered into Notable period) are always preserved.
+    When ``min_hour`` is provided (0-23), single-day timed events must start at or
+    after ``min_hour:00`` (or extend past ``min_hour:00`` when carried in from an
+    earlier day). All-day single-day events on included days are kept.
+    """
+    if min_hour is not None and not (0 <= min_hour <= 23):
+        raise ValueError(f"min_hour must be between 0 and 23 (got {min_hour}).")
+
+    cutoff_time = time(min_hour, 0) if min_hour is not None else None
+    filtered: List[Dict[str, Any]] = []
+    for occ in occurrences:
+        if occ.get("multi_day"):
+            filtered.append(occ)
+            continue
+
+        start_dt = occ["start"]
+        end_dt = occ.get("end") or start_dt
+        d = start_dt.date()
+        if d < start_date and end_dt.date() >= start_date:
+            d = start_date
+        if d < start_date or d > end_date:
+            continue
+        if weekdays_only and d.weekday() >= 5:
+            continue
+        if occ.get("is_all_day") or cutoff_time is None:
+            filtered.append(occ)
+            continue
+
+        if start_dt.date() == d:
+            if start_dt.time() >= cutoff_time:
+                filtered.append(occ)
+        else:
+            cutoff_dt = datetime.combine(d, cutoff_time, tzinfo=start_dt.tzinfo)
+            if end_dt > cutoff_dt:
+                filtered.append(occ)
+    return filtered
+
+
+def filter_daily_lines_by_weekday(
+    daily_lines: List[str],
+    start_date: date,
+    end_date: date,
+    weekdays_only: bool = True,
+) -> List[str]:
+    """Drop Saturday/Sunday date blocks from rendered daily lines when ``weekdays_only`` is set."""
+    if not weekdays_only or not daily_lines:
+        return daily_lines
+
+    weekend_keys: Set[Tuple[int, int]] = set()
+    cur_d = start_date
+    while cur_d <= end_date:
+        if cur_d.weekday() >= 5:
+            weekend_keys.add((cur_d.month, cur_d.day))
+        cur_d += timedelta(days=1)
+
+    date_re = re.compile(r"^\s*[-*+]\s+(\d{1,2})/(\d{1,2})\b")
+    kept: List[str] = []
+    skip_block = False
+    for line in daily_lines:
+        m = date_re.match(line)
+        if m:
+            dk = (int(m.group(1)), int(m.group(2)))
+            skip_block = dk in weekend_keys
+            if not skip_block:
+                kept.append(line)
+        elif not skip_block and line.strip():
+            kept.append(line)
+    return kept
