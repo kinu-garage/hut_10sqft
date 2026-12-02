@@ -44,8 +44,11 @@ Example target Markdown format (anonymized)::
 """
 
 import json
+import logging
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+logger = logging.getLogger(__name__)
 
 
 def extract_section_bounds(
@@ -523,6 +526,27 @@ def _merge_single_daily_block(
     return kept_body
 
 
+def _group_incoming_daily_blocks(
+    daily_lines: List[str],
+) -> List[Tuple[Tuple[int, int], str, List[str]]]:
+    """Group incoming daily lines by canonical ``(month, day)`` key preserving order."""
+    grouped: List[Tuple[Tuple[int, int], str, List[str]]] = []
+    idx_by_key: Dict[Tuple[int, int], int] = {}
+    for dk_str, header_line, cal_items in _parse_daily_blocks(daily_lines):
+        dk = _parse_date_key(dk_str)
+        if dk not in idx_by_key:
+            idx_by_key[dk] = len(grouped)
+            grouped.append((dk, header_line, list(cal_items)))
+        else:
+            existing_dk, existing_header, existing_items = grouped[idx_by_key[dk]]
+            grouped[idx_by_key[dk]] = (
+                existing_dk,
+                existing_header,
+                existing_items + list(cal_items),
+            )
+    return grouped
+
+
 def merge_daily_section(
     original_body: str,
     daily_lines: List[str],
@@ -553,7 +577,7 @@ def merge_daily_section(
     if not daily_lines:
         return original_body or ""
 
-    parsed_incoming = _parse_daily_blocks(daily_lines)
+    grouped_incoming = _group_incoming_daily_blocks(daily_lines)
     prev_map = {
         _canonical_date_key(k): set(v)
         for k, v in (previously_synced or {}).items()
@@ -568,12 +592,12 @@ def merge_daily_section(
 
     if sec_idx is None:
         incoming_blocks: List[Tuple[Tuple[int, int], str, List[str]]] = []
-        for dk_str, header_line, cal_items in parsed_incoming:
-            dk_key = _canonical_date_key(dk_str)
+        for dk, header_line, cal_items in grouped_incoming:
+            dk_key = f"{dk[0]}/{dk[1]}"
             prev_for_date = prev_map.get(dk_key, set())
             to_add = _filter_new_items(cal_items, set(), prev_for_date, managed_tag)
             if to_add or dk_key not in prev_map:
-                incoming_blocks.append((_parse_date_key(dk_str), header_line, to_add))
+                incoming_blocks.append((dk, header_line, to_add))
         if not incoming_blocks:
             return original_body or ""
         tagged_all: List[str] = []
@@ -595,9 +619,8 @@ def merge_daily_section(
 
     preamble, blocks, block_idx_by_key = _extract_existing_daily_blocks(section_lines)
 
-    for dk_str, header_line, cal_items in parsed_incoming:
-        dk = _parse_date_key(dk_str)
-        dk_key = _canonical_date_key(dk_str)
+    for dk, header_line, cal_items in grouped_incoming:
+        dk_key = f"{dk[0]}/{dk[1]}"
         prev_for_date: Optional[Set[str]] = (
             prev_map.get(dk_key, set()) if previously_synced is not None else None
         )
@@ -703,22 +726,30 @@ def _snapshot_regex(snapshot_tag: str) -> re.Pattern:
     )
 
 
-def extract_synced_snapshot(
+def _parse_synced_snapshot(
     body: str, snapshot_tag: str = "gcal-synced"
-) -> Dict[str, Any]:
-    """Extract previously synced schedule snapshot from a hidden HTML comment."""
+) -> Tuple[Dict[str, Any], bool]:
+    """Parse ``<!-- <snapshot_tag>: ... -->`` and report whether a valid snapshot was found."""
     empty: Dict[str, Any] = {"daily": {}, "notable": []}
     if not body:
-        return empty
+        return empty, False
     m = _snapshot_regex(snapshot_tag).search(body)
     if not m:
-        return empty
+        return empty, False
     try:
         raw = json.loads(m.group(1))
-    except (ValueError, TypeError):
-        return empty
+    except (ValueError, TypeError) as exc:
+        logger.warning(
+            "Ignoring malformed '%s' snapshot comment: %s", snapshot_tag, exc
+        )
+        return empty, False
     if not isinstance(raw, dict):
-        return empty
+        logger.warning(
+            "Ignoring non-object '%s' snapshot comment (got %s)",
+            snapshot_tag,
+            type(raw).__name__,
+        )
+        return empty, False
 
     daily: Dict[str, List[str]] = {}
     raw_daily = raw.get("daily")
@@ -740,7 +771,15 @@ def extract_synced_snapshot(
         if isinstance(raw_notable, list)
         else []
     )
-    return {"daily": daily, "notable": notable}
+    return {"daily": daily, "notable": notable}, True
+
+
+def extract_synced_snapshot(
+    body: str, snapshot_tag: str = "gcal-synced"
+) -> Dict[str, Any]:
+    """Extract previously synced schedule snapshot from a hidden HTML comment."""
+    snapshot, _ = _parse_synced_snapshot(body, snapshot_tag=snapshot_tag)
+    return snapshot
 
 
 def update_synced_snapshot(
@@ -786,10 +825,9 @@ def sync_schedule_sections(
     notable_default_header: str = "## Notable period",
 ) -> str:
     """Merge Daily and Notable period sections while respecting manual deletions and edits."""
-    has_snapshot = bool(
-        current_body and _snapshot_regex(snapshot_tag).search(current_body)
+    prev_snapshot, has_valid_snapshot = _parse_synced_snapshot(
+        current_body, snapshot_tag=snapshot_tag
     )
-    prev_snapshot = extract_synced_snapshot(current_body, snapshot_tag=snapshot_tag)
     prev_daily = {
         _canonical_date_key(k): set(v)
         for k, v in prev_snapshot["daily"].items()
@@ -802,7 +840,7 @@ def sync_schedule_sections(
         section_header_regex=daily_section_regex,
         default_header=daily_default_header,
         managed_tag=managed_tag,
-        previously_synced=prev_daily if has_snapshot else None,
+        previously_synced=prev_daily if has_valid_snapshot else None,
     )
     updated_body = merge_section_unique_lines(
         updated_body,
@@ -810,12 +848,12 @@ def sync_schedule_sections(
         notable_section_regex,
         default_header=notable_default_header,
         managed_tag=managed_tag,
-        previously_synced=prev_notable if has_snapshot else None,
+        previously_synced=prev_notable if has_valid_snapshot else None,
     )
 
     next_daily_snapshot = {k: list(v) for k, v in prev_snapshot["daily"].items()}
-    for dk_str, _, cal_items in _parse_daily_blocks(daily_lines):
-        dk_key = _canonical_date_key(dk_str)
+    for dk, _, cal_items in _group_incoming_daily_blocks(daily_lines):
+        dk_key = f"{dk[0]}/{dk[1]}"
         cal_norms = {
             normalize_checklist_text(item, managed_tag=managed_tag)
             for item in cal_items
