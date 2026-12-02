@@ -915,6 +915,79 @@ class TestCalendarUtil(unittest.TestCase):
             daily_lines,
         )
 
+    def test_filter_schedule_occurrences_dst_fallback_carry_in(self):
+        tz = zoneinfo.ZoneInfo("America/New_York")
+        # 2026-11-01 is fall-back DST transition in America/New_York (02:00 EDT -> 01:00 EST)
+        # Event ends at 01:00 EST (fold=1, 06:00 UTC), which is 1 hour AFTER 01:00 EDT (fold=0, 05:00 UTC)
+        # Event ending at 01:00 EDT (fold=0, 05:00 UTC) equals cutoff and must stay excluded.
+        occs = [
+            {
+                "cal_name": "1-Household",
+                "summary": "Ends 1a EST (fold=1)",
+                "start": datetime(2026, 10, 31, 23, 0, tzinfo=tz),
+                "end": datetime(2026, 11, 1, 1, 0, fold=1, tzinfo=tz),
+                "is_all_day": False,
+                "multi_day": False,
+            },
+            {
+                "cal_name": "1-Household",
+                "summary": "Ends 1a EDT (fold=0)",
+                "start": datetime(2026, 10, 31, 23, 0, tzinfo=tz),
+                "end": datetime(2026, 11, 1, 1, 0, fold=0, tzinfo=tz),
+                "is_all_day": False,
+                "multi_day": False,
+            },
+        ]
+        filtered = filter_schedule_occurrences(
+            occs,
+            start_date=date(2026, 11, 1),
+            end_date=date(2026, 11, 1),
+            min_hour=1,
+            weekdays_only=False,
+        )
+        self.assertEqual([o["summary"] for o in filtered], ["Ends 1a EST (fold=1)"])
+
+    def test_filter_daily_lines_by_weekday_multi_year_same_month_day(self):
+        # 2025-12-05 is Friday; 2026-12-05 is Saturday; 2026-12-06 is Sunday
+        start_d = date(2025, 12, 5)
+        end_d = date(2026, 12, 6)
+        daily_lines_with_tokens = [
+            "- 12/5 Fri",
+            "   - [ ] 3p-4p Friday event",
+            "- 12/5 Sat",
+            "   - [ ] 9a-10a Saturday event",
+            "- 12/6 Sun",
+            "   - [ ] 10a-11a Sunday event",
+        ]
+        self.assertEqual(
+            filter_daily_lines_by_weekday(
+                daily_lines_with_tokens, start_d, end_d, weekdays_only=True
+            ),
+            [
+                "- 12/5 Fri",
+                "   - [ ] 3p-4p Friday event",
+            ],
+        )
+
+        # Also works chronologically when weekday tokens are omitted
+        daily_lines_no_tokens = [
+            "- 12/5",
+            "   - [ ] 3p-4p Friday event",
+            "- 12/5",
+            "   - [ ] 9a-10a Saturday event",
+            "- 12/6",
+            "   - [ ] 10a-11a Sunday event",
+        ]
+        self.assertEqual(
+            filter_daily_lines_by_weekday(
+                daily_lines_no_tokens, start_d, end_d, weekdays_only=True
+            ),
+            [
+                "- 12/5",
+                "   - [ ] 3p-4p Friday event",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

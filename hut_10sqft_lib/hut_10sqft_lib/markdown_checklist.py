@@ -268,7 +268,7 @@ def normalize_checklist_text(
     text = re.sub(r"~~(.*?)~~", r"\1", text)
     text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
     text = re.sub(r"(\*\*|__)(.*?)\1", r"\2", text)
-    text = re.sub(r"\b(1[0-2]|[1-9])00([ap])\b", r"\1\2", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(1[0-2]|[1-9]):?00([ap])\b", r"\1\2", text, flags=re.IGNORECASE)
     return " ".join(text.split())
 
 
@@ -350,6 +350,25 @@ def _sort_daily_blocks(
     )
 
 
+def _has_indented_continuation(
+    section_lines: List[str],
+    blank_idx: int,
+    bullet_re: re.Pattern,
+    min_indent: int,
+) -> bool:
+    """Return True if a blank line bridges a parent bullet to an indented continuation."""
+    for scan_idx in range(blank_idx + 1, len(section_lines)):
+        next_line = section_lines[scan_idx]
+        if not next_line.strip():
+            continue
+        m_next = bullet_re.match(next_line)
+        if m_next and len(m_next.group(1)) <= min_indent:
+            return False
+        next_indent = len(next_line) - len(next_line.lstrip(" \t"))
+        return next_indent > min_indent
+    return False
+
+
 def _group_section_items(section_lines: List[str]) -> List[Tuple[str, List[str]]]:
     """Group top-level bullets with their nested sub-bullets or continuation lines."""
     bullet_re = re.compile(r"^(\s*)[-*+]\s+")
@@ -363,14 +382,19 @@ def _group_section_items(section_lines: List[str]) -> List[Tuple[str, List[str]]
 
     groups: List[Tuple[str, List[str]]] = []
     in_item = False
-    for line in section_lines:
+    for idx, line in enumerate(section_lines):
         m = bullet_re.match(line)
         if m and len(m.group(1)) <= min_indent:
             groups.append((line, []))
             in_item = True
         elif not line.strip():
-            groups.append((line, []))
-            in_item = False
+            if in_item and _has_indented_continuation(
+                section_lines, idx, bullet_re, min_indent
+            ):
+                groups[-1][1].append(line)
+            else:
+                groups.append((line, []))
+                in_item = False
         elif in_item:
             groups[-1][1].append(line)
         else:
@@ -383,15 +407,19 @@ def _should_keep_managed_group(
     child_lines: List[str],
     active_norms: Set[str],
     managed_tag: Optional[str],
+    prev_synced_norms: Optional[Set[str]] = None,
 ) -> bool:
     """Return True if a grouped item should stay in the markdown section."""
     if not managed_tag or managed_tag not in item_line:
         return True
-    if normalize_checklist_text(item_line, managed_tag=managed_tag) in active_norms:
+    norm = normalize_checklist_text(item_line, managed_tag=managed_tag)
+    if norm in active_norms:
         return True
     if re.match(r"^\s*[-*+]\s+\[[xX]\]\s+", item_line):
         return True
     if any(c.strip() for c in child_lines):
+        return True
+    if prev_synced_norms is not None and norm not in prev_synced_norms:
         return True
     return False
 
@@ -400,13 +428,16 @@ def _prune_managed_section_lines(
     section_lines: List[str],
     active_norms: Set[str],
     managed_tag: Optional[str],
+    prev_synced_norms: Optional[Set[str]] = None,
 ) -> List[str]:
-    """Prune stale unchecked managed lines without nested notes, keeping all else."""
+    """Prune stale unchecked unedited managed lines without nested notes."""
     if not managed_tag:
         return list(section_lines)
     kept: List[str] = []
     for item_line, child_lines in _group_section_items(section_lines):
-        if _should_keep_managed_group(item_line, child_lines, active_norms, managed_tag):
+        if _should_keep_managed_group(
+            item_line, child_lines, active_norms, managed_tag, prev_synced_norms
+        ):
             kept.append(item_line)
             kept.extend(child_lines)
     return kept
@@ -465,7 +496,7 @@ def _extract_existing_daily_blocks(
 def _merge_single_daily_block(
     block_body: List[str],
     cal_items: List[str],
-    prev_for_date: Set[str],
+    prev_for_date: Optional[Set[str]],
     managed_tag: Optional[str],
 ) -> List[str]:
     """Prune stale managed items and append new items to a single date block."""
@@ -473,13 +504,17 @@ def _merge_single_daily_block(
         normalize_checklist_text(item, managed_tag=managed_tag)
         for item in cal_items
     } - {""}
-    kept_body = _prune_managed_section_lines(block_body, cal_norms, managed_tag)
+    kept_body = _prune_managed_section_lines(
+        block_body, cal_norms, managed_tag, prev_synced_norms=prev_for_date
+    )
     existing_norms = {
         normalize_checklist_text(l, managed_tag=managed_tag)
         for l in kept_body
         if l.strip()
     } - {""}
-    to_add = _filter_new_items(cal_items, existing_norms, prev_for_date, managed_tag)
+    to_add = _filter_new_items(
+        cal_items, existing_norms, prev_for_date or set(), managed_tag
+    )
     if to_add:
         ins_i = len(kept_body)
         while ins_i > 0 and not kept_body[ins_i - 1].strip():
@@ -563,9 +598,13 @@ def merge_daily_section(
     for dk_str, header_line, cal_items in parsed_incoming:
         dk = _parse_date_key(dk_str)
         dk_key = _canonical_date_key(dk_str)
-        prev_for_date = prev_map.get(dk_key, set())
+        prev_for_date: Optional[Set[str]] = (
+            prev_map.get(dk_key, set()) if previously_synced is not None else None
+        )
         if dk not in block_idx_by_key:
-            to_add = _filter_new_items(cal_items, set(), prev_for_date, managed_tag)
+            to_add = _filter_new_items(
+                cal_items, set(), prev_for_date or set(), managed_tag
+            )
             if to_add or dk_key not in prev_map:
                 block_idx_by_key[dk] = len(blocks)
                 blocks.append((dk, header_line, to_add))
@@ -606,7 +645,10 @@ def merge_section_unique_lines(
     """
     if not candidate_lines and not managed_tag:
         return original_body or ""
-    prev_set = set(previously_synced or set())
+    prev_opt: Optional[Set[str]] = (
+        set(previously_synced) if previously_synced is not None else None
+    )
+    prev_set = prev_opt or set()
     lines = (original_body or "").splitlines()
     sec_idx, end_idx = extract_section_bounds(lines, section_header_regex)
     if sec_idx is None:
@@ -625,7 +667,9 @@ def merge_section_unique_lines(
         normalize_checklist_text(l, managed_tag=managed_tag)
         for l in candidate_lines
     } - {""}
-    pruned_section = _prune_managed_section_lines(section_lines, cand_norms, managed_tag)
+    pruned_section = _prune_managed_section_lines(
+        section_lines, cand_norms, managed_tag, prev_synced_norms=prev_opt
+    )
 
     working_body = original_body
     if pruned_section != section_lines:
@@ -742,6 +786,9 @@ def sync_schedule_sections(
     notable_default_header: str = "## Notable period",
 ) -> str:
     """Merge Daily and Notable period sections while respecting manual deletions and edits."""
+    has_snapshot = bool(
+        current_body and _snapshot_regex(snapshot_tag).search(current_body)
+    )
     prev_snapshot = extract_synced_snapshot(current_body, snapshot_tag=snapshot_tag)
     prev_daily = {
         _canonical_date_key(k): set(v)
@@ -755,7 +802,7 @@ def sync_schedule_sections(
         section_header_regex=daily_section_regex,
         default_header=daily_default_header,
         managed_tag=managed_tag,
-        previously_synced=prev_daily,
+        previously_synced=prev_daily if has_snapshot else None,
     )
     updated_body = merge_section_unique_lines(
         updated_body,
@@ -763,7 +810,7 @@ def sync_schedule_sections(
         notable_section_regex,
         default_header=notable_default_header,
         managed_tag=managed_tag,
-        previously_synced=prev_notable,
+        previously_synced=prev_notable if has_snapshot else None,
     )
 
     next_daily_snapshot = {k: list(v) for k, v in prev_snapshot["daily"].items()}

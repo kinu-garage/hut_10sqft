@@ -446,9 +446,49 @@ def filter_schedule_occurrences(
                 filtered.append(occ)
         else:
             cutoff_dt = datetime.combine(d, cutoff_time, tzinfo=start_dt.tzinfo)
-            if end_dt > cutoff_dt:
+            if end_dt.tzinfo is not None and cutoff_dt.tzinfo is not None:
+                utc_tz = zoneinfo.ZoneInfo("UTC")
+                if end_dt.astimezone(utc_tz) > cutoff_dt.astimezone(utc_tz):
+                    filtered.append(occ)
+            elif end_dt > cutoff_dt:
                 filtered.append(occ)
     return filtered
+
+
+_WEEKEND_TOKENS = {"sa", "sat", "saturday", "su", "sun", "sunday"}
+_WEEKDAY_TOKENS = {
+    "mo", "mon", "monday",
+    "tu", "tue", "tues", "tuesday",
+    "we", "wed", "wednesday",
+    "th", "thu", "thur", "thurs", "thursday",
+    "fr", "fri", "friday",
+}
+
+
+def _resolve_header_is_weekend(
+    month: int,
+    day: int,
+    token: Optional[str],
+    cursor: date,
+    end_date: date,
+) -> Tuple[bool, date]:
+    """Classify a daily header as weekend or weekday using token or chronological date lookup."""
+    tok_lower = token.lower() if token else ""
+    if tok_lower in _WEEKEND_TOKENS or tok_lower in _WEEKDAY_TOKENS:
+        is_weekend = tok_lower in _WEEKEND_TOKENS
+        scan = cursor
+        while scan <= end_date:
+            if scan.month == month and scan.day == day and (scan.weekday() >= 5) == is_weekend:
+                return is_weekend, scan + timedelta(days=1)
+            scan += timedelta(days=1)
+        return is_weekend, cursor
+
+    scan = cursor
+    while scan <= end_date:
+        if scan.month == month and scan.day == day:
+            return scan.weekday() >= 5, scan + timedelta(days=1)
+        scan += timedelta(days=1)
+    return False, cursor
 
 
 def filter_daily_lines_by_weekday(
@@ -461,21 +501,17 @@ def filter_daily_lines_by_weekday(
     if not weekdays_only or not daily_lines:
         return daily_lines
 
-    weekend_keys: Set[Tuple[int, int]] = set()
-    cur_d = start_date
-    while cur_d <= end_date:
-        if cur_d.weekday() >= 5:
-            weekend_keys.add((cur_d.month, cur_d.day))
-        cur_d += timedelta(days=1)
-
-    date_re = re.compile(r"^\s*[-*+]\s+(\d{1,2})/(\d{1,2})\b")
+    date_re = re.compile(r"^\s*[-*+]\s+(\d{1,2})/(\d{1,2})(?:\s+([A-Za-z]+))?\b")
     kept: List[str] = []
     skip_block = False
+    cursor = start_date
     for line in daily_lines:
         m = date_re.match(line)
         if m:
-            dk = (int(m.group(1)), int(m.group(2)))
-            skip_block = dk in weekend_keys
+            month, day = int(m.group(1)), int(m.group(2))
+            skip_block, cursor = _resolve_header_is_weekend(
+                month, day, m.group(3), cursor, end_date
+            )
             if not skip_block:
                 kept.append(line)
         elif not skip_block and line.strip():

@@ -436,6 +436,18 @@ class TestMarkdownChecklist(unittest.TestCase):
             normalize_checklist_text("   - [ ] 6p-730p School: Movie Night"),
             "6p-730p School: Movie Night",
         )
+        self.assertEqual(
+            normalize_checklist_text("   - [ ] 6:00p-7:30p Dinner"),
+            "6p-7:30p Dinner",
+        )
+        self.assertEqual(
+            normalize_checklist_text("   - [ ] 12:00a Midnight"),
+            "12a Midnight",
+        )
+        self.assertNotEqual(
+            normalize_checklist_text("   - [ ] 6:30p Dinner"),
+            normalize_checklist_text("   - [ ] 6:00p Dinner"),
+        )
 
     def test_sync_schedule_sections_snapshot_prevents_resurrecting_deleted_items(self):
         snap_re = re.compile(r"<!--\s*gcal-synced:.*?-->\n?", re.DOTALL)
@@ -582,6 +594,104 @@ class TestMarkdownChecklist(unittest.TestCase):
         self.assertEqual(replaced.count("<!-- gcal-synced:"), 1)
         parsed = extract_synced_snapshot(replaced)
         self.assertEqual(parsed, {"daily": {"12/1": ["3p Test"]}, "notable": ["Trip"]})
+
+    def test_adjacent_and_blank_separated_notes_preserve_stale_parent(self):
+        tag = "<!-- gcal -->"
+        daily_body = (
+            "### Daily\n"
+            "- 12/2 Wed\n"
+            f"   - [ ] 3p-4p Adjacent Note Event {tag}\n"
+            "      - Adjacent child note\n"
+            f"   - [ ] 5p-6p Blank Separated Event {tag}\n"
+            "\n"
+            "      Blank-separated indented note\n"
+            f"   - [ ] 7p-8p Stale No Note {tag}\n"
+            "\n"
+            "   - [ ] Manual item\n"
+        )
+        merged_daily = merge_daily_section(
+            daily_body, ["- 12/2 Wed"], managed_tag=tag
+        )
+        self.assertIn(f"   - [ ] 3p-4p Adjacent Note Event {tag}\n      - Adjacent child note", merged_daily)
+        self.assertIn(
+            f"   - [ ] 5p-6p Blank Separated Event {tag}\n\n      Blank-separated indented note",
+            merged_daily,
+        )
+        self.assertNotIn("7p-8p Stale No Note", merged_daily)
+        self.assertIn("   - [ ] Manual item", merged_daily)
+
+        notable_body = (
+            "### Notable period\n"
+            f"- 12/4 Fri – 12/6 Sun Trip A {tag}\n"
+            "  Adjacent notable note\n"
+            f"- 12/8 Tue – 12/9 Wed Trip B {tag}\n"
+            "\n"
+            "  Blank-separated notable note\n"
+            f"- 12/10 Thu – 12/11 Fri Stale Trip {tag}\n"
+            "- Manual milestone\n"
+        )
+        merged_notable = merge_section_unique_lines(
+            notable_body, [], r"Notable period", default_header="## Notable period", managed_tag=tag
+        )
+        self.assertIn(f"- 12/4 Fri – 12/6 Sun Trip A {tag}\n  Adjacent notable note", merged_notable)
+        self.assertIn(f"- 12/8 Tue – 12/9 Wed Trip B {tag}\n\n  Blank-separated notable note", merged_notable)
+        self.assertNotIn("Stale Trip", merged_notable)
+        self.assertIn("- Manual milestone", merged_notable)
+
+    def test_sync_schedule_sections_preserves_wording_edits_and_prunes_unedited_stale(self):
+        snap_re = re.compile(r"<!--\s*gcal-synced:.*?-->\n?", re.DOTALL)
+        initial_op = "### Notable period\n\n### Daily\n- 11/30 Mon\n"
+        daily_run1 = [
+            "- 11/30 Mon",
+            "   - [ ] 5p-6p Swim",
+            "   - [ ] 605p-650p Martial Arts",
+        ]
+        notable_run1 = ["- 12/4 Fri – 12/6 Sun Family Trip"]
+
+        # 1. Initial sync writes snapshot
+        after_run1 = sync_schedule_sections(initial_op, daily_run1, notable_run1)
+        self.assertIn("605p-650p Martial Arts <!-- gcal -->", after_run1)
+        self.assertIn("5p-6p Swim <!-- gcal -->", after_run1)
+        self.assertIn("Family Trip <!-- gcal -->", after_run1)
+
+        # 2. User renames wording locally while retaining <!-- gcal -->
+        edited = after_run1.replace(
+            "605p-650p Martial Arts <!-- gcal -->",
+            "605p-650p Karate <!-- gcal -->",
+        ).replace(
+            "Family Trip <!-- gcal -->",
+            "Weekend in Philly <!-- gcal -->",
+        )
+
+        # 3. Re-sync with same calendar preserves edited wording and does not re-add original
+        after_run2 = sync_schedule_sections(edited, daily_run1, notable_run1)
+        visible_run2 = snap_re.sub("", after_run2)
+        self.assertIn("605p-650p Karate <!-- gcal -->", visible_run2)
+        self.assertNotIn("605p-650p Martial Arts", visible_run2)
+        self.assertIn("5p-6p Swim <!-- gcal -->", visible_run2)
+        self.assertIn("Weekend in Philly <!-- gcal -->", visible_run2)
+        self.assertNotIn("Family Trip", visible_run2)
+
+        # 4. Unedited Swim is removed from calendar -> Swim is pruned, Karate stays
+        daily_run3 = [
+            "- 11/30 Mon",
+            "   - [ ] 605p-650p Martial Arts",
+        ]
+        after_run3 = sync_schedule_sections(after_run2, daily_run3, notable_run1)
+        visible_run3 = snap_re.sub("", after_run3)
+        self.assertNotIn("5p-6p Swim", visible_run3)
+        self.assertIn("605p-650p Karate <!-- gcal -->", visible_run3)
+        self.assertIn("Weekend in Philly <!-- gcal -->", visible_run3)
+
+        # 5. All events removed from 11/30 and Notable period -> edited wording STILL stays
+        after_run4 = sync_schedule_sections(after_run3, ["- 11/30 Mon"], [])
+        visible_run4 = snap_re.sub("", after_run4)
+        self.assertIn("605p-650p Karate <!-- gcal -->", visible_run4)
+        self.assertIn("Weekend in Philly <!-- gcal -->", visible_run4)
+
+        # 6. Subsequent sync continues to preserve edited wording
+        after_run5 = sync_schedule_sections(after_run4, ["- 11/30 Mon"], [])
+        self.assertEqual(after_run5, after_run4)
 
 
 if __name__ == "__main__":
