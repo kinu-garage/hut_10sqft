@@ -693,6 +693,100 @@ class TestMarkdownChecklist(unittest.TestCase):
         after_run5 = sync_schedule_sections(after_run4, ["- 11/30 Mon"], [])
         self.assertEqual(after_run5, after_run4)
 
+    def test_merge_daily_section_and_sync_combines_repeated_month_day_across_years(self):
+        tag = "<!-- gcal -->"
+        daily_lines = [
+            "- 12/5 Fri",
+            "   - [ ] 3p-4p Event 2025",
+            "- 12/5 Sat",
+            "   - [ ] 9a-10a Event 2026",
+        ]
+
+        # Creating Daily section from scratch combines both under one 12/5 header
+        created = merge_daily_section("", daily_lines, managed_tag=tag)
+        self.assertEqual(created.count("- 12/5"), 1)
+        self.assertIn(f"   - [ ] 3p-4p Event 2025 {tag}", created)
+        self.assertIn(f"   - [ ] 9a-10a Event 2026 {tag}", created)
+
+        # Merging into existing Daily section keeps both and is idempotent
+        existing = "### Daily\n- 12/5 Fri\n"
+        merged = merge_daily_section(existing, daily_lines, managed_tag=tag)
+        self.assertEqual(merged.count("- 12/5"), 1)
+        self.assertIn(f"   - [ ] 3p-4p Event 2025 {tag}", merged)
+        self.assertIn(f"   - [ ] 9a-10a Event 2026 {tag}", merged)
+        self.assertEqual(merge_daily_section(merged, daily_lines, managed_tag=tag), merged)
+
+        # sync_schedule_sections keeps both in OP and in snapshot across repeated syncs
+        snap_re = re.compile(r"<!--\s*gcal-synced:.*?-->\n?", re.DOTALL)
+        synced1 = sync_schedule_sections(existing, daily_lines, [])
+        synced2 = sync_schedule_sections(synced1, daily_lines, [])
+        self.assertEqual(synced2, synced1)
+        visible = snap_re.sub("", synced2)
+        self.assertIn(f"   - [ ] 3p-4p Event 2025 {tag}", visible)
+        self.assertIn(f"   - [ ] 9a-10a Event 2026 {tag}", visible)
+        snap = extract_synced_snapshot(synced2)
+        self.assertEqual(
+            snap["daily"]["12/5"],
+            ["3p-4p Event 2025", "9a-10a Event 2026"],
+        )
+
+    def test_sync_schedule_sections_malformed_snapshot_prunes_stale_and_recovers(self):
+        snap_re = re.compile(r"<!--\s*gcal-synced:.*?-->\n?", re.DOTALL)
+        tag = "<!-- gcal -->"
+        daily_in = [
+            "- 11/30 Mon",
+            "   - [ ] 605p-650p Active event",
+        ]
+        notable_in = ["- 12/4 Fri – 12/6 Sun Active trip"]
+
+        # 1. Malformed JSON comment triggers no-snapshot recovery -> stale items pruned
+        malformed_body = (
+            "### Notable period\n"
+            f"- 11/25 Wed – 11/27 Fri Stale trip {tag}\n"
+            f"- 12/4 Fri – 12/6 Sun Active trip {tag}\n\n"
+            "### Daily\n"
+            "- 11/30 Mon\n"
+            f"   - [ ] 4p-5p Stale event {tag}\n"
+            f"   - [ ] 605p-650p Active event {tag}\n\n"
+            "<!-- gcal-synced: {not valid json -->\n"
+        )
+        with self.assertLogs("hut_10sqft_lib.markdown_checklist", level="WARNING"):
+            recovered = sync_schedule_sections(malformed_body, daily_in, notable_in)
+        visible = snap_re.sub("", recovered)
+        self.assertNotIn("Stale event", visible)
+        self.assertNotIn("Stale trip", visible)
+        self.assertIn(f"605p-650p Active event {tag}", visible)
+        self.assertIn(f"12/4 Fri – 12/6 Sun Active trip {tag}", visible)
+        self.assertEqual(
+            extract_synced_snapshot(recovered),
+            {
+                "daily": {"11/30": ["605p-650p Active event"]},
+                "notable": ["12/4 Fri – 12/6 Sun Active trip"],
+            },
+        )
+
+        # 2. Non-dict JSON comment (e.g. []) also falls back to no-snapshot recovery
+        nondict_body = malformed_body.replace("{not valid json", "[]")
+        with self.assertLogs("hut_10sqft_lib.markdown_checklist", level="WARNING"):
+            recovered_nondict = sync_schedule_sections(nondict_body, daily_in, notable_in)
+        visible_nondict = snap_re.sub("", recovered_nondict)
+        self.assertNotIn("Stale event", visible_nondict)
+        self.assertNotIn("Stale trip", visible_nondict)
+
+        # 3. Contrast with valid empty snapshot: edited item not in snapshot stays preserved
+        valid_empty_body = (
+            "### Notable period\n"
+            f"- 12/4 Fri – 12/6 Sun Edited trip {tag}\n\n"
+            "### Daily\n"
+            "- 11/30 Mon\n"
+            f"   - [ ] 605p-650p Edited event {tag}\n\n"
+            '<!-- gcal-synced: {"daily":{},"notable":[]} -->\n'
+        )
+        preserved = sync_schedule_sections(valid_empty_body, daily_in, notable_in)
+        visible_preserved = snap_re.sub("", preserved)
+        self.assertIn(f"605p-650p Edited event {tag}", visible_preserved)
+        self.assertIn(f"12/4 Fri – 12/6 Sun Edited trip {tag}", visible_preserved)
+
 
 if __name__ == "__main__":
     unittest.main()
