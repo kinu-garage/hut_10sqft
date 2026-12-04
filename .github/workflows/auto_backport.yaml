@@ -1,7 +1,8 @@
 name: Auto Backport Labeler
 
 'on':
-  pull_request_target:
+  # Safe use of pull_request_target: only runs after merge into develop, and explicitly checks out 'develop' rather than the PR head.
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
     types:
       - closed
   workflow_dispatch:
@@ -21,27 +22,33 @@ name: Auto Backport Labeler
         default: false
         type: boolean
 
-permissions:
-  pull-requests: write
-  contents: read
-  issues: write
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || inputs.pr_number || github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   auto-backport:
     name: Evaluate and Label Backports
+    permissions:
+      contents: read
+      pull-requests: write # Required by retrobranch to inspect PR metadata and apply backport labels
+      issues: write # Required by retrobranch to comment on PRs/issues when reporting backport results
     if: >
       github.event_name == 'workflow_dispatch' ||
       (github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'develop')
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           ref: ${{ github.event_name == 'pull_request_target' && 'develop' || '' }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Evaluate PR and Apply Backport Labels
-        uses: kinu-garage/retrobranch@main
+        uses: kinu-garage/retrobranch@ecec03540d7afcae1641bb97e4bd973836235794 # main
         with:
           pr-number: ${{ github.event.pull_request.number || inputs.pr_number }}
           base-branch: "develop"
