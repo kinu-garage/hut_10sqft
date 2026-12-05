@@ -25,7 +25,7 @@ name: Auto Backport Labeler
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || inputs.pr_number || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || inputs.pr_number || github.run_id }}-${{ inputs.dry_run || false }}-${{ inputs.filter_branches || '' }}
   cancel-in-progress: false
 
 jobs:
