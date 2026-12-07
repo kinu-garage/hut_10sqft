@@ -18,7 +18,9 @@ from datetime import date, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 from hut_10sqft_lib.calendar_util import (
+    extract_ical_calendar_name,
     extract_occurrences_in_window,
+    fetch_and_validate_calendars,
     fetch_ical_content,
     filter_daily_lines_by_weekday,
     filter_schedule_occurrences,
@@ -987,6 +989,209 @@ class TestCalendarUtil(unittest.TestCase):
                 "   - [ ] 3p-4p Friday event",
             ],
         )
+
+    def test_extract_ical_calendar_name(self):
+        plain = (
+            "BEGIN:VCALENDAR\r\n"
+            "VERSION:2.0\r\n"
+            "X-WR-CALNAME:Team Alpha\r\n"
+            "BEGIN:VEVENT\r\n"
+            "SUMMARY:Practice\r\n"
+            "END:VEVENT\r\n"
+            "END:VCALENDAR\r\n"
+        )
+        self.assertEqual(extract_ical_calendar_name(plain), "Team Alpha")
+
+        folded = (
+            "BEGIN:VCALENDAR\r\n"
+            "X-WR-CALNAME:Team \r\n"
+            " Alpha\r\n"
+            "END:VCALENDAR\r\n"
+        )
+        self.assertEqual(extract_ical_calendar_name(folded), "Team Alpha")
+
+        escaped = (
+            "BEGIN:VCALENDAR\n"
+            r"X-WR-CALNAME:Alpha\, Beta\; Back\\Slash\\,Literal\nLine" + "\n"
+            "END:VCALENDAR\n"
+        )
+        self.assertEqual(
+            extract_ical_calendar_name(escaped),
+            "Alpha, Beta; Back\\Slash\\,Literal\nLine",
+        )
+
+        parameterized = (
+            "BEGIN:VCALENDAR\n"
+            "X-WR-CALNAME;LANGUAGE=en:Calendar A\n"
+            "END:VCALENDAR\n"
+        )
+        self.assertEqual(extract_ical_calendar_name(parameterized), "Calendar A")
+
+        quoted_colon_param = (
+            "BEGIN:VCALENDAR\n"
+            'X-WR-CALNAME;X-SOURCE="https://example.com":Team\n'
+            "END:VCALENDAR\n"
+        )
+        self.assertEqual(extract_ical_calendar_name(quoted_colon_param), "Team")
+
+        quoted_colon_in_val = (
+            "BEGIN:VCALENDAR\n"
+            'X-WR-CALNAME:Team "A:B"\n'
+            "END:VCALENDAR\n"
+        )
+        self.assertEqual(extract_ical_calendar_name(quoted_colon_in_val), 'Team "A:B"')
+
+        unicode_sep = (
+            "BEGIN:VCALENDAR\r\n"
+            "X-WR-CALNAME:Team\u2028Alpha\u2029Cal\r\n"
+            "END:VCALENDAR\r\n"
+        )
+        self.assertEqual(
+            extract_ical_calendar_name(unicode_sep), "Team\u2028Alpha\u2029Cal"
+        )
+
+        bare_cr_folded = (
+            "BEGIN:VCALENDAR\r"
+            "X-WR-CALNAME:Team \r"
+            " Alpha\r"
+            "BEGIN:VEVENT\r"
+            "UID:cr-1\r"
+            "SUMMARY:Line\u2028Sep\u2029Event\r"
+            "DTSTART:20261207T170000Z\r"
+            "END:VEVENT\r"
+            "END:VCALENDAR\r"
+        )
+        self.assertEqual(extract_ical_calendar_name(bare_cr_folded), "Team Alpha")
+        cr_events = parse_ical_vevents(bare_cr_folded, cal_name="Team Alpha")
+        self.assertEqual(len(cr_events), 1)
+        self.assertEqual(cr_events[0]["SUMMARY"], "Line\u2028Sep\u2029Event")
+
+        missing = "BEGIN:VCALENDAR\nVERSION:2.0\nEND:VCALENDAR\n"
+        self.assertIsNone(extract_ical_calendar_name(missing))
+
+        empty = "BEGIN:VCALENDAR\nX-WR-CALNAME:   \nEND:VCALENDAR\n"
+        self.assertIsNone(extract_ical_calendar_name(empty))
+
+        nested_only = (
+            "BEGIN:VCALENDAR\n"
+            "BEGIN:VEVENT\n"
+            "X-WR-CALNAME:ShouldBeIgnored\n"
+            "END:VEVENT\n"
+            "END:VCALENDAR\n"
+        )
+        self.assertIsNone(extract_ical_calendar_name(nested_only))
+
+        outside_vcalendar = (
+            "BEGIN:VEVENT\n"
+            "X-WR-CALNAME:ShouldBeIgnored\n"
+            "END:VEVENT\n"
+        )
+        self.assertIsNone(extract_ical_calendar_name(outside_vcalendar))
+
+    def test_fetch_and_validate_calendars(self):
+        feeds = {
+            "https://example.com/cal_a.ics": (
+                "BEGIN:VCALENDAR\n"
+                "X-WR-CALNAME:Calendar A\n"
+                "BEGIN:VEVENT\n"
+                "UID:k1\n"
+                "SUMMARY:Soccer\n"
+                "DTSTART:20261207T170000Z\n"
+                "END:VEVENT\n"
+                "END:VCALENDAR\n"
+            ),
+            "https://example.com/team_alpha.ics": (
+                "BEGIN:VCALENDAR\n"
+                "X-WR-CALNAME:Team Alpha\n"
+                "BEGIN:VEVENT\n"
+                "UID:t1\n"
+                "SUMMARY:Piano\n"
+                "DTSTART:20261207T180000Z\n"
+                "END:VEVENT\n"
+                "END:VCALENDAR\n"
+            ),
+            "https://example.com/renamed.ics": (
+                "BEGIN:VCALENDAR\n"
+                "X-WR-CALNAME:Shared Renamed\n"
+                "BEGIN:VEVENT\n"
+                "UID:r1\n"
+                "SUMMARY:Dinner\n"
+                "DTSTART:20261207T190000Z\n"
+                "END:VEVENT\n"
+                "END:VCALENDAR\n"
+            ),
+            "https://example.com/no_header.ics": (
+                "BEGIN:VCALENDAR\n"
+                "BEGIN:VEVENT\n"
+                "UID:nh1\n"
+                "SUMMARY:Errand\n"
+                "DTSTART:20261207T200000Z\n"
+                "END:VEVENT\n"
+                "END:VCALENDAR\n"
+            ),
+        }
+
+        def fake_fetcher(url):
+            if url == "https://example.com/broken.ics":
+                raise RuntimeError("HTTP 404")
+            return feeds[url]
+
+        # Happy path
+        infos = []
+        errs = []
+        events, errors = fetch_and_validate_calendars(
+            {
+                "Calendar A": "https://example.com/cal_a.ics",
+                "Team Alpha": "https://example.com/team_alpha.ics",
+            },
+            fetcher=fake_fetcher,
+            log_info=infos.append,
+            log_error=errs.append,
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(errs, [])
+        self.assertEqual([ev["SUMMARY"] for ev in events], ["Soccer", "Piano"])
+        self.assertTrue(any("Fetching 'Calendar A'" in msg for msg in infos))
+
+        # Mixed failures: missing URL, fetch error, missing header, renamed header
+        errs.clear()
+        events, errors = fetch_and_validate_calendars(
+            {
+                "Calendar A": "https://example.com/cal_a.ics",
+                "Missing": "   ",
+                "Broken": "https://example.com/broken.ics",
+                "Shared": "https://example.com/renamed.ics",
+                "Personal": "https://example.com/no_header.ics",
+            },
+            fetcher=fake_fetcher,
+            log_error=errs.append,
+        )
+        self.assertEqual(len(errors), 4)
+        self.assertEqual(errors, errs)
+        self.assertIn("Missing", errors[0])
+        self.assertIn("not configured", errors[0])
+        self.assertIn("HTTP 404", errors[1])
+        self.assertIn("X-WR-CALNAME mismatch", errors[2])
+        self.assertIn("Shared Renamed", errors[2])
+        self.assertIn("missing X-WR-CALNAME header", errors[3])
+        # Healthy, renamed, and missing-header feeds still contribute events for sync-then-fail
+        self.assertEqual(
+            [ev["SUMMARY"] for ev in events], ["Soccer", "Dinner", "Errand"]
+        )
+
+        # validate_name=False skips header errors while keeping URL/fetch errors
+        events, errors = fetch_and_validate_calendars(
+            {
+                "Missing": None,
+                "Broken": "https://example.com/broken.ics",
+                "Shared": "https://example.com/renamed.ics",
+                "Personal": "https://example.com/no_header.ics",
+            },
+            validate_name=False,
+            fetcher=fake_fetcher,
+        )
+        self.assertEqual(len(errors), 2)
+        self.assertEqual([ev["SUMMARY"] for ev in events], ["Dinner", "Errand"])
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ import re
 import urllib.request
 import zoneinfo
 from datetime import date, datetime, time, timedelta
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from dateutil import rrule
 
@@ -33,18 +33,90 @@ def fetch_ical_content(url_or_path: str, timeout: float = 10.0) -> str:
         return f.read()
 
 
+def _unfold_ical_lines(ics_text: str) -> List[str]:
+    """Unfold RFC 5545 folded iCalendar lines, splitting only on CRLF, LF, or CR."""
+    if not ics_text:
+        return []
+    # Match CRLF first so "\r\n" splits as one line break, then bare LF or CR;
+    # unlike str.splitlines(), this leaves U+2028/U+2029 intact inside values.
+    raw_lines = re.split(r"\r\n|\n|\r", ics_text)
+    if raw_lines and raw_lines[-1] == "":
+        raw_lines.pop()
+    lines: List[str] = []
+    for raw_line in raw_lines:
+        if raw_line.startswith((" ", "\t")):
+            if lines:
+                lines[-1] += raw_line[1:]
+        else:
+            lines.append(raw_line)
+    return lines
+
+
+def _unescape_ical_text(value: str) -> str:
+    """Unescape RFC 5545 text escape sequences in a single pass."""
+    def _repl(match: re.Match) -> str:
+        ch = match.group(1)
+        if ch in ("n", "N"):
+            return "\n"
+        return ch
+
+    # Match backslash + one of [, ; \ n N] and capture the escaped char for single-pass decoding.
+    return re.sub(r"\\([,;\\nN])", _repl, value)
+
+
+def _split_ical_property(line: str) -> Optional[Tuple[str, str]]:
+    """Split an iCalendar content line on the first colon outside quoted parameter values."""
+    in_quotes = False
+    for idx, ch in enumerate(line):
+        if ch == '"':
+            in_quotes = not in_quotes
+        elif ch == ":" and not in_quotes:
+            return line[:idx], line[idx + 1:]
+    return None
+
+
+def _parse_calname_line(line: str) -> Optional[Tuple[bool, Optional[str]]]:
+    """If line is an X-WR-CALNAME property, return (True, cleaned_value); else None."""
+    prop = _split_ical_property(line)
+    if prop is None:
+        return None
+    k, v = prop
+    if k.split(";", 1)[0].strip().upper() != "X-WR-CALNAME":
+        return None
+    cleaned = _unescape_ical_text(v).strip()
+    return (True, cleaned or None)
+
+
+def extract_ical_calendar_name(ics_text: str) -> Optional[str]:
+    """Extract the top-level VCALENDAR X-WR-CALNAME header from iCal text."""
+    lines = _unfold_ical_lines(ics_text)
+    in_vcalendar = False
+    depth = 0
+
+    for line in lines:
+        upper_line = line.upper()
+        if upper_line == "BEGIN:VCALENDAR" and depth == 0:
+            in_vcalendar = True
+            depth = 1
+        elif upper_line.startswith("BEGIN:"):
+            depth += 1
+        elif upper_line.startswith("END:"):
+            depth = max(0, depth - 1)
+            if depth == 0:
+                in_vcalendar = False
+        elif in_vcalendar and depth == 1:
+            parsed = _parse_calname_line(line)
+            if parsed is not None:
+                return parsed[1]
+    return None
+
+
 def parse_ical_vevents(ics_text: str, cal_name: str = "") -> List[Dict[str, Any]]:
     """Parse RFC 5545 iCalendar text into a list of VEVENT dictionaries.
 
     Handles line unfolding and multi-value fields (EXDATE).
     """
-    lines: List[str] = []
-    for raw_line in ics_text.splitlines():
-        if raw_line.startswith(" ") or raw_line.startswith("\t"):
-            if lines:
-                lines[-1] += raw_line[1:]
-        else:
-            lines.append(raw_line)
+    lines = _unfold_ical_lines(ics_text)
 
     events: List[Dict[str, Any]] = []
     cur: Optional[Dict[str, Any]] = None
@@ -76,6 +148,62 @@ def parse_ical_vevents(ics_text: str, cal_name: str = "") -> List[Dict[str, Any]
             if ";" in k:
                 cur[k_clean + "_PARAMS"] = k.split(";")[1:]
     return events
+
+
+def _validate_calendar_name(cal_name: str, ics_text: str) -> Optional[str]:
+    """Return an error string if X-WR-CALNAME is missing or does not match cal_name."""
+    actual_name = extract_ical_calendar_name(ics_text)
+    if actual_name is None:
+        return f"Calendar '{cal_name}': missing X-WR-CALNAME header in iCal feed."
+    if actual_name != cal_name:
+        return (
+            f"Calendar '{cal_name}': X-WR-CALNAME mismatch "
+            f"(expected '{cal_name}', got '{actual_name}')."
+        )
+    return None
+
+
+def fetch_and_validate_calendars(
+    cal_urls: Dict[str, Optional[str]],
+    *,
+    validate_name: bool = True,
+    fetcher: Callable[[str], str] = fetch_ical_content,
+    log_info: Optional[Callable[[str], None]] = None,
+    log_error: Optional[Callable[[str], None]] = None,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Fetch iCal feeds, optionally validate X-WR-CALNAME, and parse VEVENTs.
+
+    Returns ``(all_events, errors)``. Healthy and renamed feeds still contribute
+    parsed events so callers can implement sync-then-fail workflows.
+    """
+    emit_info = log_info or (lambda _msg: None)
+    emit_error = log_error or (lambda _msg: None)
+    all_events: List[Dict[str, Any]] = []
+    errors: List[str] = []
+
+    for cal_name, url in cal_urls.items():
+        if not url or not url.strip():
+            msg = f"Calendar '{cal_name}': URL is not configured."
+            emit_error(msg)
+            errors.append(msg)
+            continue
+        emit_info(f"Fetching '{cal_name}'...")
+        try:
+            ics_text = fetcher(url)
+            if validate_name:
+                name_err = _validate_calendar_name(cal_name, ics_text)
+                if name_err:
+                    emit_error(name_err)
+                    errors.append(name_err)
+            evs = parse_ical_vevents(ics_text, cal_name=cal_name)
+            emit_info(f"  Loaded {len(evs)} raw events from {cal_name}.")
+            all_events.extend(evs)
+        except Exception as e:
+            msg = f"Calendar '{cal_name}': failed to fetch/parse iCal feed ({e})."
+            emit_error(msg)
+            errors.append(msg)
+
+    return all_events, errors
 
 
 def parse_datetime_val(
