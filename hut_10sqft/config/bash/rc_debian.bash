@@ -47,6 +47,14 @@ if [ -d "$HOME/.nvm" ]; then
   export NVM_DIR="$HOME/.nvm"
   [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
   [ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"
+  # nvm.sh keeps a version inherited through PATH (e.g. from the desktop
+  # session) instead of applying the `default` alias. Apply it explicitly, so
+  # that `nvm alias default system` takes effect and pre-commit sees the
+  # system Node instead of falling back to nodeenv.
+  # https://github.com/kinu-garage/essay_in_idleness/issues/603
+  if command -v nvm >/dev/null 2>&1; then
+    nvm use --silent default >/dev/null 2>&1
+  fi
 fi
 
 # 202401 Dumb solution to https://github.com/kinu-garage/hut_10sqft/issues/985#issuecomment-1911905752
