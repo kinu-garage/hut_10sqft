@@ -14,8 +14,10 @@ import logging
 import os
 import pathlib
 import pwd
+import re
 import shlex
 import shutil
+import stat
 import tempfile
 from typing import List
 
@@ -413,6 +415,18 @@ class ShellCapableOsSetup(AbstCompSetupFactory):
             self.add_runtime_issue(e)
             self._logger.warning(f"Failed to create agy-rc wrapper at '{path_agy_rc_bin}': {e}")
 
+    _JSONC_COMMENT_RE = re.compile(r'("(?:\\.|[^"\\])*")|//[^\r\n]*|/\*.*?\*/', re.DOTALL)
+    _JSONC_TRAILING_COMMA_RE = re.compile(r'("(?:\\.|[^"\\])*")|,(?=\s*[\]}])')
+
+    @classmethod
+    def _loads_jsonc(cls, raw_text: str):
+        """
+        @summary: Parse strict JSON or VS Code JSONC (comments and trailing commas).
+        """
+        no_comments = cls._JSONC_COMMENT_RE.sub(lambda m: m.group(1) if m.group(1) is not None else " ", raw_text)
+        strict_json = cls._JSONC_TRAILING_COMMA_RE.sub(lambda m: m.group(1) if m.group(1) is not None else "", no_comments)
+        return json.loads(strict_json)
+
     def setup_vscode_antigravity_remote_control(self):
         """
         @summary: Remove incompatible '--remote-control' from VS Code 'antigravity.serverArgs' if present.
@@ -426,7 +440,7 @@ class ShellCapableOsSetup(AbstCompSetupFactory):
             if os.path.exists(path_vscode_settings):
                 with open(path_vscode_settings, "r", encoding="utf-8") as fh:
                     try:
-                        vscode_settings = json.load(fh)
+                        vscode_settings = self._loads_jsonc(fh.read())
                     except json.JSONDecodeError as jde:
                         self._logger.warning(f"Preserving malformed VS Code settings at '{path_vscode_settings}': {jde}")
                         vscode_settings = None
@@ -438,11 +452,31 @@ class ShellCapableOsSetup(AbstCompSetupFactory):
                             vscode_settings["antigravity.serverArgs"] = filtered_args
                         else:
                             vscode_settings.pop("antigravity.serverArgs", None)
-                        with open(path_vscode_settings, "w", encoding="utf-8") as fh:
-                            json.dump(vscode_settings, fh, indent=4)
-                        self._logger.info(
-                            f"Removed incompatible '--remote-control' from 'antigravity.serverArgs' in '{path_vscode_settings}'."
+                        target_path = os.path.realpath(path_vscode_settings)
+                        target_mode = stat.S_IMODE(os.stat(target_path).st_mode)
+                        temp_file = tempfile.NamedTemporaryFile(
+                            dir=os.path.dirname(target_path),
+                            prefix="settings.",
+                            suffix=".tmp",
+                            mode="w",
+                            encoding="utf-8",
+                            delete=False,
                         )
+                        temp_path = temp_file.name
+                        try:
+                            with temp_file as fh:
+                                json.dump(vscode_settings, fh, indent=4)
+                            os.chmod(temp_path, target_mode)
+                            os.replace(temp_path, target_path)
+                            self._logger.info(
+                                f"Removed incompatible '--remote-control' from 'antigravity.serverArgs' in '{path_vscode_settings}'."
+                            )
+                        finally:
+                            if os.path.lexists(temp_path):
+                                try:
+                                    os.remove(temp_path)
+                                except OSError:
+                                    pass
         except Exception as e:
             self.add_runtime_issue(e)
             self._logger.warning(f"Failed to clean up VS Code Antigravity settings at '{path_vscode_settings}': {e}")
