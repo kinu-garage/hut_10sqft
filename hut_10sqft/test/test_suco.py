@@ -1455,11 +1455,27 @@ def test_setup_agent_remote_control(tmp_path, monkeypatch):
     assert data_jsonc.get("custom.url") == "https://example.com/a, ] /* keep */"
     assert data_jsonc.get("editor.fontSize") == 14
 
-    # Verify malformed VS Code settings.json is preserved unchanged
-    malformed_content = '{\n  // broken\n  "antigravity.serverArgs": ["--remote-control"\n'
-    vscode_settings.write_text(malformed_content, encoding="utf-8")
+    # Verify malformed VS Code settings.json is preserved unchanged (including '[,]', '{,}', and '[1,,]')
+    for malformed_content in (
+        '{\n  // broken\n  "antigravity.serverArgs": ["--remote-control"\n',
+        '{"antigravity.serverArgs": ["--remote-control"], "other": [,]}\n',
+        '{"antigravity.serverArgs": ["--remote-control"], "other": {,}}\n',
+        '{"antigravity.serverArgs": ["--remote-control"], "other": [1,,]}\n',
+    ):
+        vscode_settings.write_text(malformed_content, encoding="utf-8")
+        setup.setup_vscode_antigravity_remote_control()
+        assert vscode_settings.read_text(encoding="utf-8") == malformed_content
+
+    # Verify empty array '[]' and single-element trailing comma '[1,]' remain valid JSONC
+    valid_jsonc_arrays = (
+        '{"antigravity.serverArgs": ["--remote-control"], "empty": [], "nums": [1,],}\n'
+    )
+    vscode_settings.write_text(valid_jsonc_arrays, encoding="utf-8")
     setup.setup_vscode_antigravity_remote_control()
-    assert vscode_settings.read_text(encoding="utf-8") == malformed_content
+    data_arrays = json.loads(vscode_settings.read_text(encoding="utf-8"))
+    assert "antigravity.serverArgs" not in data_arrays
+    assert data_arrays.get("empty") == []
+    assert data_arrays.get("nums") == [1]
 
     # Verify symlinked settings.json remains a symlink and target permissions are preserved
     real_vscode_settings = home_dir / "dotfiles_settings.json"

@@ -416,16 +416,24 @@ class ShellCapableOsSetup(AbstCompSetupFactory):
             self._logger.warning(f"Failed to create agy-rc wrapper at '{path_agy_rc_bin}': {e}")
 
     _JSONC_COMMENT_RE = re.compile(r'("(?:\\.|[^"\\])*")|//[^\r\n]*|/\*.*?\*/', re.DOTALL)
-    _JSONC_TRAILING_COMMA_RE = re.compile(r'("(?:\\.|[^"\\])*")|,(?=\s*[\]}])')
+    _JSONC_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|\s+|[{}\[\]:,]|[^\s{}\[\]:,"]+|"')
 
     @classmethod
     def _loads_jsonc(cls, raw_text: str):
         """
-        @summary: Parse strict JSON or VS Code JSONC (comments and trailing commas).
+        @summary: Parse strict JSON or VS Code JSONC (comments and valid trailing commas).
         """
         no_comments = cls._JSONC_COMMENT_RE.sub(lambda m: m.group(1) if m.group(1) is not None else " ", raw_text)
-        strict_json = cls._JSONC_TRAILING_COMMA_RE.sub(lambda m: m.group(1) if m.group(1) is not None else "", no_comments)
-        return json.loads(strict_json)
+        tokens = [m.group(0) for m in cls._JSONC_TOKEN_RE.finditer(no_comments)]
+        non_ws_indices = [i for i, tok in enumerate(tokens) if not tok.isspace()]
+        for pos, idx in enumerate(non_ws_indices):
+            if tokens[idx] == "," and pos > 0 and pos + 1 < len(non_ws_indices):
+                prev_tok = tokens[non_ws_indices[pos - 1]]
+                next_tok = tokens[non_ws_indices[pos + 1]]
+                # Only remove a trailing comma that follows a value token, rejecting malformed '[,]' / '{,}' / '[1,,]'.
+                if next_tok in ("]", "}") and prev_tok not in ("[", "{", ",", ":"):
+                    tokens[idx] = ""
+        return json.loads("".join(tokens))
 
     def setup_vscode_antigravity_remote_control(self):
         """
