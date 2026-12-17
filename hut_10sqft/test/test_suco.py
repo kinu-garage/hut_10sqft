@@ -1410,9 +1410,30 @@ def test_setup_agent_remote_control(tmp_path, monkeypatch):
     assert agy_rc_bin.is_symlink()
     assert target_custom.read_text(encoding="utf-8") == "#!/bin/sh\necho custom\n"
 
-    # 4. Antigravity extension serverArgs in VS Code settings.json
+    # 4. Antigravity extension serverArgs in VS Code settings.json: must NOT inject '--remote-control'
     data_vscode = json.loads(vscode_settings.read_text(encoding="utf-8"))
-    assert "--remote-control" in data_vscode.get("antigravity.serverArgs", [])
+    assert "--remote-control" not in data_vscode.get("antigravity.serverArgs", [])
+    assert data_vscode.get("editor.fontSize") == 14
+
+    # Verify legacy '--remote-control' is removed while preserving other serverArgs and settings
+    vscode_settings.write_text(
+        json.dumps({"editor.fontSize": 14, "antigravity.serverArgs": ["--remote-control", "--log-file=/tmp/agy.log"]}),
+        encoding="utf-8",
+    )
+    setup.setup_vscode_antigravity_remote_control()
+    data_vscode_preserved = json.loads(vscode_settings.read_text(encoding="utf-8"))
+    assert data_vscode_preserved.get("antigravity.serverArgs") == ["--log-file=/tmp/agy.log"]
+    assert data_vscode_preserved.get("editor.fontSize") == 14
+
+    # Verify 'antigravity.serverArgs' key is removed entirely if '--remote-control' was the only entry
+    vscode_settings.write_text(
+        json.dumps({"editor.fontSize": 14, "antigravity.serverArgs": ["--remote-control"]}),
+        encoding="utf-8",
+    )
+    setup.setup_vscode_antigravity_remote_control()
+    data_vscode_cleaned = json.loads(vscode_settings.read_text(encoding="utf-8"))
+    assert "antigravity.serverArgs" not in data_vscode_cleaned
+    assert data_vscode_cleaned.get("editor.fontSize") == 14
 
     # 5. Verify malformed Claude settings.json is preserved and not overwritten
     path_claude_settings.write_text("{malformed json content: [", encoding="utf-8")
