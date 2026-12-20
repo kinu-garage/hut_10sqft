@@ -13,6 +13,7 @@ setup(
  install_requires=[
      'colcon-common-extensions',
      'python-dateutil',
+     'PyYAML>=6.0.1,<7.0.0',
      'setuptools',
      ],
  zip_safe=True,
@@ -20,8 +21,19 @@ setup(
  maintainer_email='iisaac.saito@gmail.com',
  description='A library package for generic utility for setting up computer environment.',
  license='Apache',
- entry_points={},
+ entry_points={
+  'console_scripts': [
+   'gdrive-sorter = hut_10sqft_lib.gdrive_sorter:main',
+  ],
+ },
  extras_require={
+  'gdrive': [
+   'google-api-python-client>=2.150.0,<3.0.0',
+   'google-auth>=2.35.0,<3.0.0',
+   'google-genai>=1.0.0,<2.0.0',
+   'pypdf>=5.0.0,<6.0.0',
+   'PyYAML>=6.0.1,<7.0.0',
+  ],
   'test': ['pytest'],
  },
 )

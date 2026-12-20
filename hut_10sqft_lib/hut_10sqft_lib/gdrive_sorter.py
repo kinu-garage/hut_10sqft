@@ -1,0 +1,889 @@
+# Copyright 2026 Kinu Garage Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Automated, priority-ordered Google Drive file sorter with Gemini classification."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+from datetime import datetime
+import io
+import json
+import logging
+import os
+import re
+import sys
+from typing import Any, Protocol
+import urllib.error
+import urllib.request
+from zoneinfo import ZoneInfo
+
+import yaml
+
+EASTERN_TZ = ZoneInfo("America/New_York")
+FOLDER_MIME = "application/vnd.google-apps.folder"
+GDOC_MIME = "application/vnd.google-apps.document"
+GSHEET_MIME = "application/vnd.google-apps.spreadsheet"
+PDF_MIME = "application/pdf"
+IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp"}
+MAX_MULTIMODAL_BYTES = 15 * 1024 * 1024
+MIN_PDF_TEXT_CHARS = 40
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+
+LOGGER = logging.getLogger("drive_sorter")
+
+
+class DriveClient(Protocol):
+    """Minimal Google Drive operations used by the sorter."""
+
+    def list_files(self, folder_id: str) -> list[dict[str, Any]]: ...
+
+    def download_bytes(self, file_id: str) -> bytes: ...
+
+    def export_text(self, file_id: str, mime_type: str) -> str: ...
+
+    def get_folder_metadata(self, folder_id: str) -> dict[str, Any]: ...
+
+    def find_subfolder(self, parent_id: str, name: str) -> dict[str, Any] | None: ...
+
+    def create_subfolder(self, parent_id: str, name: str) -> dict[str, Any]: ...
+
+    def move_file(
+        self, file_id: str, add_parent_id: str, remove_parent_ids: list[str]
+    ) -> dict[str, Any]: ...
+
+
+class ClassifierClient(Protocol):
+    """Minimal Gemini classification and OCR operations used by the sorter."""
+
+    def extract_text_from_bytes(
+        self, data: bytes, mime_type: str, filename: str
+    ) -> str: ...
+
+    def classify(
+        self,
+        *,
+        filename: str,
+        text: str,
+        prompt: str,
+        raw_bytes: bytes | None = None,
+        mime_type: str | None = None,
+    ) -> tuple[bool, str]: ...
+
+
+@dataclass
+class Rule:
+    """Single routing rule loaded from YAML configuration."""
+
+    rule_id: str
+    rule_type: str  # "llm_classifier" | "text_match" | "hybrid_match"
+    target_folder_id: str
+    report_section: str = "filed"  # "action_required" | "other_parties" | "filed"
+    prompt: str = ""
+    patterns: list[str] = field(default_factory=list)
+    regex_patterns: list[str] = field(default_factory=list)
+    subfolder_mode: str = "none"  # "none" | "current_year"
+    target_folder_name: str = ""
+
+
+@dataclass
+class MatchDecision:
+    """Outcome of evaluating a single Drive file against the ordered rules."""
+
+    file_id: str
+    filename: str
+    file_url: str
+    matched_rule: Rule | None = None
+    destination_folder_id: str = ""
+    destination_folder_name: str = ""
+    destination_folder_url: str = ""
+    reason: str = ""
+    moved: bool = False
+    error: str = ""
+
+
+class GoogleDriveAdapter:
+    """Google Drive v3 API implementation backed by a Service Account."""
+
+    def __init__(self, service: Any) -> None:
+        self._service = service
+        self._folder_cache: dict[str, dict[str, Any]] = {}
+
+    @classmethod
+    def from_env(cls, key_value: str) -> GoogleDriveAdapter:
+        from google.oauth2 import service_account
+        from googleapiclient.discovery import build
+
+        raw_key = key_value.strip()
+        if raw_key.startswith("{"):
+            info = json.loads(raw_key)
+        else:
+            with open(raw_key, encoding="utf-8") as handle:
+                info = json.load(handle)
+
+        creds = service_account.Credentials.from_service_account_info(
+            info,
+            scopes=["https://www.googleapis.com/auth/drive"],
+        )
+        service = build("drive", "v3", credentials=creds, cache_discovery=False)
+        return cls(service)
+
+    def list_files(self, folder_id: str) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        page_token: str | None = None
+        query = (
+            f"'{folder_id}' in parents and trashed = false "
+            f"and mimeType != '{FOLDER_MIME}'"
+        )
+        while True:
+            resp = (
+                self._service.files()
+                .list(
+                    q=query,
+                    fields=(
+                        "nextPageToken, "
+                        "files(id, name, mimeType, size, webViewLink, parents)"
+                    ),
+                    pageSize=100,
+                    pageToken=page_token,
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True,
+                )
+                .execute()
+            )
+            results.extend(resp.get("files", []))
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                break
+        return results
+
+    def _download_request(self, request: Any) -> bytes:
+        from googleapiclient.http import MediaIoBaseDownload
+
+        buf = io.BytesIO()
+        downloader = MediaIoBaseDownload(buf, request)
+        done = False
+        while not done:
+            _, done = downloader.next_chunk()
+        return buf.getvalue()
+
+    def download_bytes(self, file_id: str) -> bytes:
+        request = self._service.files().get_media(
+            fileId=file_id, supportsAllDrives=True
+        )
+        return self._download_request(request)
+
+    def export_text(self, file_id: str, mime_type: str) -> str:
+        request = self._service.files().export_media(
+            fileId=file_id, mimeType=mime_type
+        )
+        return self._download_request(request).decode("utf-8", errors="replace")
+
+    def get_folder_metadata(self, folder_id: str) -> dict[str, Any]:
+        if folder_id in self._folder_cache:
+            return self._folder_cache[folder_id]
+        meta = (
+            self._service.files()
+            .get(
+                fileId=folder_id,
+                fields="id, name, webViewLink",
+                supportsAllDrives=True,
+            )
+            .execute()
+        )
+        self._folder_cache[folder_id] = meta
+        return meta
+
+    def find_subfolder(self, parent_id: str, name: str) -> dict[str, Any] | None:
+        safe_name = name.replace("'", "\\'")
+        query = (
+            f"'{parent_id}' in parents and name = '{safe_name}' "
+            f"and mimeType = '{FOLDER_MIME}' and trashed = false"
+        )
+        resp = (
+            self._service.files()
+            .list(
+                q=query,
+                fields="files(id, name, webViewLink)",
+                pageSize=5,
+                supportsAllDrives=True,
+                includeItemsFromAllDrives=True,
+            )
+            .execute()
+        )
+        matches = resp.get("files", [])
+        if matches:
+            self._folder_cache[matches[0]["id"]] = matches[0]
+            return matches[0]
+        return None
+
+    def create_subfolder(self, parent_id: str, name: str) -> dict[str, Any]:
+        body = {
+            "name": name,
+            "mimeType": FOLDER_MIME,
+            "parents": [parent_id],
+        }
+        created = (
+            self._service.files()
+            .create(
+                body=body,
+                fields="id, name, webViewLink",
+                supportsAllDrives=True,
+            )
+            .execute()
+        )
+        self._folder_cache[created["id"]] = created
+        return created
+
+    def move_file(
+        self, file_id: str, add_parent_id: str, remove_parent_ids: list[str]
+    ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "fileId": file_id,
+            "addParents": add_parent_id,
+            "fields": "id, parents, webViewLink",
+            "supportsAllDrives": True,
+        }
+        if remove_parent_ids:
+            kwargs["removeParents"] = ",".join(remove_parent_ids)
+        return self._service.files().update(**kwargs).execute()
+
+
+class GeminiAdapter:
+    """Google Gemini API wrapper using google-genai with structured JSON outputs."""
+
+    def __init__(self, api_key: str, model: str = DEFAULT_GEMINI_MODEL) -> None:
+        from google import genai
+
+        self._client = genai.Client(api_key=api_key)
+        self._model = model
+
+    def extract_text_from_bytes(
+        self, data: bytes, mime_type: str, filename: str
+    ) -> str:
+        from google.genai import types
+
+        if not data or len(data) > MAX_MULTIMODAL_BYTES:
+            return ""
+        part = types.Part.from_bytes(data=data, mime_type=mime_type)
+        prompt = (
+            f"Extract all readable text verbatim from this document ({filename}). "
+            "Return only the extracted text without commentary."
+        )
+        response = self._client.models.generate_content(
+            model=self._model,
+            contents=[prompt, part],
+        )
+        return (response.text or "").strip()
+
+    def classify(
+        self,
+        *,
+        filename: str,
+        text: str,
+        prompt: str,
+        raw_bytes: bytes | None = None,
+        mime_type: str | None = None,
+    ) -> tuple[bool, str]:
+        from google.genai import types
+
+        instruction = (
+            f"{prompt.strip()}\n\n"
+            'Respond strictly as JSON with schema {"match": boolean, "reason": string}. '
+            "Keep reason brief (under 25 words) without quoting private numbers or secrets.\n\n"
+            f"Filename: {filename}\n"
+            f"Extracted text:\n{text[:15000]}"
+        )
+        contents: list[Any] = [instruction]
+        if (
+            raw_bytes
+            and mime_type
+            and len(raw_bytes) <= MAX_MULTIMODAL_BYTES
+            and len(text.strip()) < MIN_PDF_TEXT_CHARS
+        ):
+            contents.append(types.Part.from_bytes(data=raw_bytes, mime_type=mime_type))
+
+        config = types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.0,
+        )
+        response = self._client.models.generate_content(
+            model=self._model,
+            contents=contents,
+            config=config,
+        )
+        raw_json = (response.text or "{}").strip()
+        try:
+            parsed = json.loads(raw_json)
+        except json.JSONDecodeError:
+            return False, "invalid JSON from Gemini classifier"
+        return bool(parsed.get("match", False)), str(parsed.get("reason", ""))[:120]
+
+
+def expand_env_vars(value: str) -> str:
+    """Expand ${VAR} placeholders strictly; raise if an expected variable is missing."""
+    pattern = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        resolved = os.environ.get(name, "").strip()
+        if not resolved:
+            raise ValueError(f"Required environment variable '{name}' is unset or empty")
+        return resolved
+
+    return pattern.sub(replace, value)
+
+
+def load_rules(config_path: str) -> list[Rule]:
+    """Load and validate ordered routing rules from a YAML file."""
+    with open(config_path, encoding="utf-8") as handle:
+        raw = yaml.safe_load(handle) or {}
+
+    raw_rules = raw.get("rules", [])
+    if not isinstance(raw_rules, list) or not raw_rules:
+        raise ValueError(f"Config '{config_path}' must define a non-empty 'rules' list")
+
+    rules: list[Rule] = []
+    valid_types = {"llm_classifier", "text_match", "hybrid_match"}
+    valid_sections = {"action_required", "other_parties", "filed"}
+    valid_subfolders = {"none", "current_year"}
+
+    for item in raw_rules:
+        rule_id = str(item["id"])
+        rule_type = str(item["type"])
+        if rule_type not in valid_types:
+            raise ValueError(f"Rule '{rule_id}' has unsupported type '{rule_type}'")
+        report_section = str(item.get("report_section", "filed"))
+        if report_section not in valid_sections:
+            raise ValueError(
+                f"Rule '{rule_id}' has invalid report_section '{report_section}'"
+            )
+        subfolder_mode = str(item.get("subfolder_mode", "none"))
+        if subfolder_mode not in valid_subfolders:
+            raise ValueError(
+                f"Rule '{rule_id}' has invalid subfolder_mode '{subfolder_mode}'"
+            )
+        target_id = expand_env_vars(str(item["target_folder_id"]))
+        rules.append(
+            Rule(
+                rule_id=rule_id,
+                rule_type=rule_type,
+                target_folder_id=target_id,
+                report_section=report_section,
+                prompt=str(item.get("prompt", "")),
+                patterns=[str(p) for p in item.get("patterns", [])],
+                regex_patterns=[str(p) for p in item.get("regex_patterns", [])],
+                subfolder_mode=subfolder_mode,
+                target_folder_name=str(item.get("target_folder_name", "")),
+            )
+        )
+    return rules
+
+
+def extract_pdf_text(data: bytes) -> str:
+    """Extract text from PDF bytes using pypdf."""
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(data))
+    chunks: list[str] = []
+    for page in reader.pages:
+        page_text = page.extract_text() or ""
+        if page_text:
+            chunks.append(page_text)
+    return "\n".join(chunks).strip()
+
+
+def extract_file_content(
+    drive: DriveClient,
+    classifier: ClassifierClient | None,
+    file_meta: dict[str, Any],
+) -> tuple[str, bytes | None]:
+    """Return (extracted_text, optional_raw_bytes_for_multimodal)."""
+    file_id = file_meta["id"]
+    filename = file_meta.get("name", "")
+    mime_type = file_meta.get("mimeType", "")
+
+    if mime_type == GDOC_MIME:
+        return drive.export_text(file_id, "text/plain"), None
+    if mime_type == GSHEET_MIME:
+        return drive.export_text(file_id, "text/csv"), None
+
+    if mime_type == PDF_MIME:
+        raw_bytes = drive.download_bytes(file_id)
+        text = extract_pdf_text(raw_bytes)
+        if len("".join(text.split())) < MIN_PDF_TEXT_CHARS and classifier is not None:
+            ocr_text = classifier.extract_text_from_bytes(raw_bytes, PDF_MIME, filename)
+            if ocr_text:
+                text = ocr_text
+        return text, raw_bytes
+
+    if mime_type in IMAGE_MIMES:
+        raw_bytes = drive.download_bytes(file_id)
+        text = (
+            classifier.extract_text_from_bytes(raw_bytes, mime_type, filename)
+            if classifier is not None
+            else ""
+        )
+        return text, raw_bytes
+
+    if mime_type.startswith("text/") or mime_type in {
+        "application/json",
+        "application/csv",
+    }:
+        raw_bytes = drive.download_bytes(file_id)
+        return raw_bytes.decode("utf-8", errors="replace"), None
+
+    return "", None
+
+
+def deterministic_text_match(rule: Rule, filename: str, text: str) -> str | None:
+    """Return match reason if any literal or regex pattern matches filename + text."""
+    haystack = f"{filename}\n{text}"
+    haystack_lower = haystack.lower()
+    for literal in rule.patterns:
+        if literal and literal.lower() in haystack_lower:
+            return "matched configured keyword pattern"
+    for pattern in rule.regex_patterns:
+        if pattern and re.search(pattern, haystack, flags=re.IGNORECASE):
+            return "matched configured regex pattern"
+    return None
+
+
+def evaluate_rule(
+    rule: Rule,
+    *,
+    filename: str,
+    text: str,
+    raw_bytes: bytes | None,
+    mime_type: str,
+    classifier: ClassifierClient | None,
+) -> tuple[bool, str]:
+    """Evaluate a single rule against one file without mutating state."""
+    if rule.rule_type == "text_match":
+        hit = deterministic_text_match(rule, filename, text)
+        return (hit is not None, hit or "")
+
+    if rule.rule_type == "llm_classifier":
+        if classifier is None:
+            raise RuntimeError(
+                f"Rule '{rule.rule_id}' requires Gemini classifier client"
+            )
+        return classifier.classify(
+            filename=filename,
+            text=text,
+            prompt=rule.prompt,
+            raw_bytes=raw_bytes,
+            mime_type=mime_type,
+        )
+
+    if rule.rule_type == "hybrid_match":
+        hit = deterministic_text_match(rule, filename, text)
+        if hit is not None:
+            return True, hit
+        if classifier is None or not rule.prompt:
+            return False, ""
+        return classifier.classify(
+            filename=filename,
+            text=text,
+            prompt=rule.prompt,
+            raw_bytes=raw_bytes,
+            mime_type=mime_type,
+        )
+
+    raise ValueError(f"Unsupported rule type: {rule.rule_type}")
+
+
+def drive_link_for_file(file_id: str, web_view_link: str | None = None) -> str:
+    return web_view_link or f"https://drive.google.com/file/d/{file_id}/view"
+
+
+def drive_link_for_folder(folder_id: str, web_view_link: str | None = None) -> str:
+    return web_view_link or f"https://drive.google.com/drive/folders/{folder_id}"
+
+
+def resolve_destination_folder(
+    drive: DriveClient,
+    rule: Rule,
+    *,
+    tax_year: str,
+    dry_run: bool,
+) -> tuple[str, str, str]:
+    """Resolve (folder_id, folder_name, folder_url), creating year subfolder if needed."""
+    root_meta = drive.get_folder_metadata(rule.target_folder_id)
+    root_name = rule.target_folder_name or root_meta.get("name", rule.target_folder_id)
+
+    if rule.subfolder_mode != "current_year":
+        return (
+            rule.target_folder_id,
+            root_name,
+            drive_link_for_folder(rule.target_folder_id, root_meta.get("webViewLink")),
+        )
+
+    existing = drive.find_subfolder(rule.target_folder_id, tax_year)
+    if existing:
+        sub_id = existing["id"]
+        sub_name = existing.get("name", tax_year)
+        sub_url = drive_link_for_folder(sub_id, existing.get("webViewLink"))
+        return sub_id, f"{root_name}/{sub_name}", sub_url
+
+    if dry_run:
+        return (
+            f"{rule.target_folder_id}/{tax_year}",
+            f"{root_name}/{tax_year} (would create)",
+            drive_link_for_folder(rule.target_folder_id, root_meta.get("webViewLink")),
+        )
+
+    created = drive.create_subfolder(rule.target_folder_id, tax_year)
+    sub_id = created["id"]
+    return (
+        sub_id,
+        f"{root_name}/{created.get('name', tax_year)}",
+        drive_link_for_folder(sub_id, created.get("webViewLink")),
+    )
+
+
+def _match_first_rule(
+    rules: list[Rule],
+    *,
+    filename: str,
+    text: str,
+    raw_bytes: bytes | None,
+    mime_type: str,
+    classifier: ClassifierClient | None,
+) -> tuple[Rule | None, str]:
+    """Evaluate rules strictly top-to-bottom and return the first match."""
+    for rule in rules:
+        matched, why = evaluate_rule(
+            rule,
+            filename=filename,
+            text=text,
+            raw_bytes=raw_bytes,
+            mime_type=mime_type,
+            classifier=classifier,
+        )
+        if matched:
+            return rule, why
+    return None, ""
+
+
+def process_files(
+    *,
+    drive: DriveClient,
+    classifier: ClassifierClient | None,
+    source_folder_id: str,
+    rules: list[Rule],
+    tax_year: str,
+    dry_run: bool,
+) -> list[MatchDecision]:
+    """List files in source_folder_id, evaluate priority-ordered rules, and route."""
+    files = drive.list_files(source_folder_id)
+    LOGGER.info("Found %d file(s) in source folder %s", len(files), source_folder_id)
+
+    decisions: list[MatchDecision] = []
+    for file_meta in files:
+        file_id = file_meta["id"]
+        filename = file_meta.get("name", file_id)
+        mime_type = file_meta.get("mimeType", "")
+        file_url = drive_link_for_file(file_id, file_meta.get("webViewLink"))
+        decision = MatchDecision(file_id=file_id, filename=filename, file_url=file_url)
+
+        try:
+            text, raw_bytes = extract_file_content(drive, classifier, file_meta)
+            matched_rule, reason = _match_first_rule(
+                rules,
+                filename=filename,
+                text=text,
+                raw_bytes=raw_bytes,
+                mime_type=mime_type,
+                classifier=classifier,
+            )
+
+            if matched_rule is None:
+                LOGGER.info(
+                    "SKIPPED | file='%s' (%s) | no rule matched", filename, file_id
+                )
+                decision.reason = "no rule matched"
+                decisions.append(decision)
+                continue
+
+            dest_id, dest_name, dest_url = resolve_destination_folder(
+                drive, matched_rule, tax_year=tax_year, dry_run=dry_run
+            )
+            decision.matched_rule = matched_rule
+            decision.destination_folder_id = dest_id
+            decision.destination_folder_name = dest_name
+            decision.destination_folder_url = dest_url
+            decision.reason = reason
+
+            if dry_run:
+                LOGGER.info(
+                    "DRY-RUN MOVE | file='%s' (%s) | rule=%s | dest='%s' (%s)",
+                    filename,
+                    file_id,
+                    matched_rule.rule_id,
+                    dest_name,
+                    dest_id,
+                )
+            else:
+                parents = file_meta.get("parents") or [source_folder_id]
+                drive.move_file(file_id, dest_id, parents)
+                decision.moved = True
+                LOGGER.info(
+                    "MOVED | file='%s' (%s) | rule=%s | dest='%s' (%s)",
+                    filename,
+                    file_id,
+                    matched_rule.rule_id,
+                    dest_name,
+                    dest_id,
+                )
+        except Exception as exc:
+            decision.error = f"{type(exc).__name__}: {exc}"
+            LOGGER.error(
+                "ERROR | file='%s' (%s) | %s", filename, file_id, decision.error
+            )
+
+        decisions.append(decision)
+
+    return decisions
+
+
+def format_report_markdown(
+    decisions: list[MatchDecision],
+    *,
+    started_at: datetime,
+    ended_at: datetime,
+    dry_run: bool = False,
+) -> str:
+    """Format the final run report matching the required GitHub issue template."""
+    start_str = started_at.astimezone(EASTERN_TZ).strftime("%Y/%m/%d %H:%M ET")
+    end_str = ended_at.astimezone(EASTERN_TZ).strftime("%Y/%m/%d %H:%M ET")
+    prefix = "[DRY-RUN] " if dry_run else ""
+
+    action_items = [
+        d
+        for d in decisions
+        if d.matched_rule
+        and d.matched_rule.report_section == "action_required"
+        and not d.error
+    ]
+    other_party_items = [
+        d
+        for d in decisions
+        if d.matched_rule
+        and d.matched_rule.report_section == "other_parties"
+        and not d.error
+    ]
+    filed_items = [
+        d
+        for d in decisions
+        if d.matched_rule
+        and d.matched_rule.report_section == "filed"
+        and not d.error
+    ]
+    skipped_items = [d for d in decisions if d.matched_rule is None and not d.error]
+    error_items = [d for d in decisions if d.error]
+
+    lines = [
+        f"{prefix}Scanned Google Drive: started on {start_str}, ended on {end_str}",
+        "",
+        "1. Files requires action",
+    ]
+    if action_items:
+        for d in action_items:
+            lines.append(f"- [{d.filename}]({d.file_url})")
+    else:
+        lines.append("- (none)")
+
+    lines.extend(["", "2. Mails in need of attention from other parties"])
+    if other_party_items:
+        for d in other_party_items:
+            lines.append(
+                f"- [{d.filename}]({d.file_url})  (moved to the "
+                f"[{d.destination_folder_name}]({d.destination_folder_url}))"
+            )
+    else:
+        lines.append("- (none)")
+
+    if filed_items or skipped_items or error_items:
+        lines.extend(["", "3. Other auto-filed / skipped"])
+        for d in filed_items:
+            assert d.matched_rule is not None
+            lines.append(
+                f"- [{d.filename}]({d.file_url})  (rule `{d.matched_rule.rule_id}` -> "
+                f"[{d.destination_folder_name}]({d.destination_folder_url}))"
+            )
+        for d in skipped_items:
+            lines.append(f"- [{d.filename}]({d.file_url})  (skipped: unmatched)")
+        for d in error_items:
+            lines.append(f"- [{d.filename}]({d.file_url})  (error: {d.error})")
+
+    return "\n".join(lines) + "\n"
+
+
+def parse_github_issue_url(issue_url: str) -> tuple[str, str, int]:
+    """Parse https://github.com/<owner>/<repo>/issues/<number>."""
+    match = re.fullmatch(
+        r"https://github\.com/([^/]+)/([^/]+)/issues/(\d+)/?",
+        issue_url.strip(),
+    )
+    if not match:
+        raise ValueError(f"Invalid GitHub issue URL: '{issue_url}'")
+    return match.group(1), match.group(2), int(match.group(3))
+
+
+def post_github_issue_comment(issue_url: str, token: str, body: str) -> str:
+    """Post a Markdown comment on a GitHub issue and return the created comment URL."""
+    owner, repo, number = parse_github_issue_url(issue_url)
+    endpoint = f"https://api.github.com/repos/{owner}/{repo}/issues/{number}/comments"
+    payload = json.dumps({"body": body}).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=payload,
+        method="POST",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return str(data.get("html_url", endpoint))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"GitHub API {exc.code} posting comment: {detail}") from exc
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Sort files in a Google Drive folder using priority rules and Gemini."
+    )
+    parser.add_argument(
+        "--config",
+        required=True,
+        help="Path to YAML file defining priority-ordered sorting rules.",
+    )
+    parser.add_argument(
+        "--source-folder-id",
+        default=os.environ.get("SOURCE_FOLDER_ID", ""),
+        help="Google Drive folder ID to scan (defaults to SOURCE_FOLDER_ID env var).",
+    )
+    parser.add_argument(
+        "--tax-year",
+        default="",
+        help=(
+            "Override year subfolder name for current_year rules "
+            "(defaults to current ET year)."
+        ),
+    )
+    parser.add_argument(
+        "--gemini-model",
+        default=os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL),
+        help=f"Gemini model ID (default: {DEFAULT_GEMINI_MODEL}).",
+    )
+    parser.add_argument(
+        "--report-issue-url",
+        default=os.environ.get("REPORT_ISSUE_URL", ""),
+        help="Optional GitHub issue URL where the run summary comment is posted.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Evaluate rules and log decisions without moving files or creating folders.",
+    )
+    parser.add_argument(
+        "--post-report-on-dry-run",
+        action="store_true",
+        help="Also post the GitHub summary comment when --dry-run is active.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%S%z",
+    )
+    args = build_arg_parser().parse_args(argv)
+
+    source_folder_id = args.source_folder_id.strip()
+    if not source_folder_id:
+        LOGGER.error("SOURCE_FOLDER_ID (or --source-folder-id) is required.")
+        return 2
+
+    sa_key = os.environ.get("GDRIVE_SERVICE_ACCOUNT_KEY", "").strip()
+    if not sa_key:
+        LOGGER.error("GDRIVE_SERVICE_ACCOUNT_KEY environment variable is required.")
+        return 2
+
+    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    rules = load_rules(args.config)
+    needs_gemini = any(r.rule_type in {"llm_classifier", "hybrid_match"} for r in rules)
+    if needs_gemini and not gemini_key:
+        LOGGER.error(
+            "GEMINI_API_KEY environment variable is required for configured rules."
+        )
+        return 2
+
+    drive = GoogleDriveAdapter.from_env(sa_key)
+    classifier = (
+        GeminiAdapter(gemini_key, model=args.gemini_model) if gemini_key else None
+    )
+
+    started_at = datetime.now(EASTERN_TZ)
+    tax_year = args.tax_year.strip() or str(started_at.year)
+
+    decisions = process_files(
+        drive=drive,
+        classifier=classifier,
+        source_folder_id=source_folder_id,
+        rules=rules,
+        tax_year=tax_year,
+        dry_run=args.dry_run,
+    )
+    ended_at = datetime.now(EASTERN_TZ)
+
+    report = format_report_markdown(
+        decisions,
+        started_at=started_at,
+        ended_at=ended_at,
+        dry_run=args.dry_run,
+    )
+    print("\n--- RUN REPORT ---\n" + report)
+
+    report_url = args.report_issue_url.strip()
+    if report_url and (not args.dry_run or args.post_report_on_dry_run):
+        gh_token = (
+            os.environ.get("REPORT_GITHUB_TOKEN", "").strip()
+            or os.environ.get("GITHUB_TOKEN", "").strip()
+        )
+        if not gh_token:
+            LOGGER.error(
+                "REPORT_ISSUE_URL is set, but neither REPORT_GITHUB_TOKEN "
+                "nor GITHUB_TOKEN is set."
+            )
+            return 1
+        comment_url = post_github_issue_comment(report_url, gh_token, report)
+        LOGGER.info("Posted summary comment: %s", comment_url)
+
+    errors = [d for d in decisions if d.error]
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
