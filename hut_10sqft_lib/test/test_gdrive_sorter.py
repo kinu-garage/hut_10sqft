@@ -1,0 +1,674 @@
+# Copyright 2026 Kinu Garage Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit tests for hut_10sqft_lib.gdrive_sorter."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import logging
+import os
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+import warnings
+from zoneinfo import ZoneInfo
+
+from hut_10sqft_lib import gdrive_sorter
+
+
+class FakeDrive:
+    """In-memory fake Drive client recording write operations."""
+
+    def __init__(self, files, folders=None, contents=None):
+        self._files = files
+        self._folders = folders or {}
+        self._contents = contents or {}
+        self.created_subfolders = []
+        self.moves = []
+        self.next_sub_id = 1
+
+    def list_files(self, folder_id: str):
+        return [f for f in self._files if folder_id in f.get("parents", [])]
+
+    def download_bytes(self, file_id: str) -> bytes:
+        return self._contents.get(file_id, b"")
+
+    def export_text(self, file_id: str, mime_type: str) -> str:
+        val = self._contents.get(file_id, b"")
+        return val.decode("utf-8") if isinstance(val, bytes) else str(val)
+
+    def get_folder_metadata(self, folder_id: str):
+        return self._folders.get(
+            folder_id,
+            {
+                "id": folder_id,
+                "name": folder_id,
+                "webViewLink": f"https://drive.google.com/drive/folders/{folder_id}",
+            },
+        )
+
+    def find_subfolder(self, parent_id: str, name: str):
+        for meta in self._folders.values():
+            if parent_id in meta.get("parents", []) and meta.get("name") == name:
+                return meta
+        return None
+
+    def create_subfolder(self, parent_id: str, name: str):
+        new_id = f"sub_{self.next_sub_id}"
+        self.next_sub_id += 1
+        meta = {
+            "id": new_id,
+            "name": name,
+            "parents": [parent_id],
+            "webViewLink": f"https://drive.google.com/drive/folders/{new_id}",
+        }
+        self._folders[new_id] = meta
+        self.created_subfolders.append((parent_id, name, new_id))
+        return meta
+
+    def move_file(self, file_id: str, add_parent_id: str, remove_parent_ids):
+        self.moves.append((file_id, add_parent_id, list(remove_parent_ids)))
+        return {"id": file_id, "parents": [add_parent_id]}
+
+
+class FakeClassifier:
+    """Deterministic fake Gemini classifier + OCR extractor."""
+
+    def __init__(self, action_keywords=None, tax_keywords=None, ocr_map=None):
+        self.action_keywords = [
+            k.lower() for k in (action_keywords or ["bill due", "signature required"])
+        ]
+        self.tax_keywords = [
+            k.lower() for k in (tax_keywords or ["annual tax return"])
+        ]
+        self.ocr_map = ocr_map or {}
+        self.classify_calls = []
+
+    def extract_text_from_bytes(
+        self, data: bytes, mime_type: str, filename: str
+    ) -> str:
+        return self.ocr_map.get(filename, "")
+
+    def classify(
+        self, *, filename: str, text: str, prompt: str, raw_bytes=None, mime_type=None
+    ):
+        self.classify_calls.append((filename, prompt[:30]))
+        combined = f"{filename}\n{text}".lower()
+        prompt_lower = prompt.lower()
+        if "action" in prompt_lower:
+            for kw in self.action_keywords:
+                if kw in combined:
+                    return True, f"detected {kw}"
+            return False, "informational only"
+        if "tax" in prompt_lower:
+            for kw in self.tax_keywords:
+                if kw in combined:
+                    return True, f"detected {kw}"
+            return False, "not tax related"
+        return False, "no match"
+
+
+def make_test_rules():
+    return [
+        gdrive_sorter.Rule(
+            rule_id="rule-1",
+            rule_type="llm_classifier",
+            target_folder_id="fld_action",
+            target_folder_name="Action Required",
+            report_section="action_required",
+            prompt="Classify mail requiring action.",
+        ),
+        gdrive_sorter.Rule(
+            rule_id="subrule-1",
+            rule_type="text_match",
+            target_folder_id="fld_parents",
+            target_folder_name="Parent Mail",
+            report_section="other_parties",
+            patterns=["Recipient Alpha", "Recipient Beta"],
+        ),
+        gdrive_sorter.Rule(
+            rule_id="subrule-2",
+            rule_type="text_match",
+            target_folder_id="fld_broker",
+            target_folder_name="Brokerage",
+            report_section="filed",
+            patterns=["AcmeWealth"],
+        ),
+        gdrive_sorter.Rule(
+            rule_id="subrule-3",
+            rule_type="hybrid_match",
+            target_folder_id="fld_tax_root",
+            target_folder_name="Taxation",
+            report_section="filed",
+            subfolder_mode="current_year",
+            regex_patterns=[
+                r"(?<![a-z0-9])form[-_ ]?1095(?:[-_ ]?[abc])?(?![a-z0-9])",
+                r"(?<![a-z0-9])w-?2(?![a-z0-9])",
+            ],
+            prompt="Classify tax documents.",
+        ),
+    ]
+
+
+class TestGdriveSorter(unittest.TestCase):
+    def _folders(self):
+        return {
+            "fld_action": {
+                "id": "fld_action",
+                "name": "Action Required",
+                "webViewLink": "https://drive.google.com/drive/folders/fld_action",
+            },
+            "fld_parents": {
+                "id": "fld_parents",
+                "name": "Parent Mail",
+                "webViewLink": "https://drive.google.com/drive/folders/fld_parents",
+            },
+            "fld_broker": {
+                "id": "fld_broker",
+                "name": "Brokerage",
+                "webViewLink": "https://drive.google.com/drive/folders/fld_broker",
+            },
+            "fld_tax_root": {
+                "id": "fld_tax_root",
+                "name": "Taxation",
+                "webViewLink": "https://drive.google.com/drive/folders/fld_tax_root",
+            },
+        }
+
+    def test_priority_order_and_tax_year_subfolder_creation(self):
+        files = [
+            {
+                "id": "f1",
+                "name": "utility_notice.txt",
+                "mimeType": "text/plain",
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/f1/view",
+            },
+            {
+                "id": "f2",
+                "name": "statement_dual_match.txt",
+                "mimeType": "text/plain",
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/f2/view",
+            },
+            {
+                "id": "f3",
+                "name": "acme_only.txt",
+                "mimeType": "text/plain",
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/f3/view",
+            },
+            {
+                "id": "f4",
+                "name": "Form-1095C_2026.txt",
+                "mimeType": "text/plain",
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/f4/view",
+            },
+            {
+                "id": "f5",
+                "name": "misc_newsletter.txt",
+                "mimeType": "text/plain",
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/f5/view",
+            },
+        ]
+        contents = {
+            # Matches rule-1 AND subrule-1 AND subrule-2 -> must route to rule-1
+            "f1": b"Dear Recipient Alpha, AcmeWealth bill due on Friday.",
+            # Skips rule-1, matches subrule-1 AND subrule-2 -> must route to subrule-1
+            "f2": b"Monthly informational report for recipient alpha via AcmeWealth.",
+            # Matches subrule-2 only
+            "f3": b"Your quarterly AcmeWealth summary is ready.",
+            # Matches subrule-3 deterministically via Form-1095*
+            "f4": b"Employer-Provided Health Insurance Offer and Coverage.",
+            # Matches nothing
+            "f5": b"Community picnic schedule for August.",
+        }
+        drive = FakeDrive(files, folders=self._folders(), contents=contents)
+        classifier = FakeClassifier()
+        rules = make_test_rules()
+
+        decisions = gdrive_sorter.process_files(
+            drive=drive,
+            classifier=classifier,
+            source_folder_id="fld_src",
+            rules=rules,
+            tax_year="2026",
+            dry_run=False,
+        )
+
+        by_id = {d.file_id: d for d in decisions}
+        self.assertEqual(by_id["f1"].matched_rule.rule_id, "rule-1")
+        self.assertEqual(by_id["f1"].destination_folder_id, "fld_action")
+
+        self.assertEqual(by_id["f2"].matched_rule.rule_id, "subrule-1")
+        self.assertEqual(by_id["f2"].destination_folder_id, "fld_parents")
+
+        self.assertEqual(by_id["f3"].matched_rule.rule_id, "subrule-2")
+        self.assertEqual(by_id["f3"].destination_folder_id, "fld_broker")
+
+        self.assertEqual(by_id["f4"].matched_rule.rule_id, "subrule-3")
+        self.assertEqual(by_id["f4"].destination_folder_name, "Taxation/2026")
+        self.assertEqual(len(drive.created_subfolders), 1)
+        self.assertEqual(drive.created_subfolders[0][:2], ("fld_tax_root", "2026"))
+
+        self.assertIsNone(by_id["f5"].matched_rule)
+        self.assertFalse(by_id["f5"].moved)
+        self.assertEqual(len(drive.moves), 4)
+
+    def test_existing_tax_year_subfolder_reused(self):
+        folders = self._folders()
+        folders["fld_tax_2026"] = {
+            "id": "fld_tax_2026",
+            "name": "2026",
+            "parents": ["fld_tax_root"],
+            "webViewLink": "https://drive.google.com/drive/folders/fld_tax_2026",
+        }
+        files = [
+            {
+                "id": "f_tax",
+                "name": "summary.gdoc",
+                "mimeType": gdrive_sorter.GDOC_MIME,
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/f_tax/view",
+            }
+        ]
+        contents = {"f_tax": b"Consolidated Annual Tax Return document."}
+        drive = FakeDrive(files, folders=folders, contents=contents)
+        classifier = FakeClassifier()
+
+        decisions = gdrive_sorter.process_files(
+            drive=drive,
+            classifier=classifier,
+            source_folder_id="fld_src",
+            rules=make_test_rules(),
+            tax_year="2026",
+            dry_run=False,
+        )
+
+        self.assertEqual(decisions[0].destination_folder_id, "fld_tax_2026")
+        self.assertEqual(drive.created_subfolders, [])
+
+    def test_dry_run_makes_zero_drive_writes_and_scanned_pdf_uses_ocr(self):
+        files = [
+            {
+                "id": "f_scan",
+                "name": "scanned_mail.pdf",
+                "mimeType": gdrive_sorter.PDF_MIME,
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/f_scan/view",
+            },
+            {
+                "id": "f_1095",
+                "name": "Form-1095A.txt",
+                "mimeType": "text/plain",
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/f_1095/view",
+            },
+        ]
+        contents = {
+            "f_scan": b"%PDF-1.4 scanned-image-without-embedded-text",
+            "f_1095": b"Health insurance marketplace statement.",
+        }
+        drive = FakeDrive(files, folders=self._folders(), contents=contents)
+        classifier = FakeClassifier(
+            ocr_map={
+                "scanned_mail.pdf": "Addressed to Recipient Beta. Informational copy."
+            }
+        )
+
+        with patch.object(gdrive_sorter, "extract_pdf_text", return_value=""):
+            decisions = gdrive_sorter.process_files(
+                drive=drive,
+                classifier=classifier,
+                source_folder_id="fld_src",
+                rules=make_test_rules(),
+                tax_year="2026",
+                dry_run=True,
+            )
+
+        self.assertEqual(decisions[0].matched_rule.rule_id, "subrule-1")
+        self.assertEqual(decisions[1].matched_rule.rule_id, "subrule-3")
+        self.assertEqual(drive.moves, [])
+        self.assertEqual(drive.created_subfolders, [])
+        self.assertFalse(any(d.moved for d in decisions))
+
+    def test_report_markdown_formatting_and_no_text_leak_in_logs(self):
+        tz = ZoneInfo("America/New_York")
+        started = datetime(2026, 12, 20, 3, 0, tzinfo=tz)
+        ended = datetime(2026, 12, 20, 3, 1, tzinfo=tz)
+        secret_body = "SECRET_SSN_123_45_6789 Recipient Alpha"
+
+        files = [
+            {
+                "id": "fa",
+                "name": "file-name-a",
+                "mimeType": "text/plain",
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/fa/view",
+            },
+            {
+                "id": "fc",
+                "name": "file-name-c",
+                "mimeType": "text/plain",
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/fc/view",
+            },
+        ]
+        drive = FakeDrive(
+            files,
+            folders=self._folders(),
+            contents={
+                "fa": b"Bill due immediately.",
+                "fc": secret_body.encode("utf-8"),
+            },
+        )
+        classifier = FakeClassifier()
+
+        with self.assertLogs("drive_sorter", level="INFO") as logs:
+            decisions = gdrive_sorter.process_files(
+                drive=drive,
+                classifier=classifier,
+                source_folder_id="fld_src",
+                rules=make_test_rules(),
+                tax_year="2026",
+                dry_run=False,
+            )
+
+        joined_logs = "\n".join(logs.output)
+        self.assertNotIn("SECRET_SSN_123_45_6789", joined_logs)
+
+        report = gdrive_sorter.format_report_markdown(
+            decisions, started_at=started, ended_at=ended, dry_run=False
+        )
+        self.assertIn(
+            "Scanned Google Drive: started on 2026/12/20 03:00 ET, ended on 2026/12/20 03:01 ET",
+            report,
+        )
+        self.assertIn("1. Files requires action", report)
+        self.assertIn(
+            "- [file-name-a](https://drive.google.com/file/d/fa/view)", report
+        )
+        self.assertIn("2. Mails in need of attention from other parties", report)
+        self.assertIn(
+            "- [file-name-c](https://drive.google.com/file/d/fc/view)  (moved to the "
+            "[Parent Mail](https://drive.google.com/drive/folders/fld_parents))",
+            report,
+        )
+
+    def test_load_rules_expands_env_and_parse_issue_url(self):
+        cfg = """
+rules:
+  - id: r1
+    type: text_match
+    target_folder_id: "${TEST_DEST_ID}"
+    patterns: ["hello"]
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as tf:
+            tf.write(cfg)
+            path = tf.name
+        try:
+            with patch.dict(os.environ, {"TEST_DEST_ID": "abc123"}, clear=False):
+                loaded = gdrive_sorter.load_rules(path)
+            self.assertEqual(loaded[0].target_folder_id, "abc123")
+        finally:
+            os.unlink(path)
+
+        owner, repo, num = gdrive_sorter.parse_github_issue_url(
+            "https://github.com/org-name/repo-name/issues/609"
+        )
+        self.assertEqual((owner, repo, num), ("org-name", "repo-name", 609))
+
+    def test_parse_classifier_response_strict_validation(self):
+        self.assertEqual(
+            gdrive_sorter.parse_classifier_response('{"match": true, "reason": "bill"}'),
+            (True, "bill"),
+        )
+        self.assertEqual(
+            gdrive_sorter.parse_classifier_response('{"match": false, "reason": "ok"}'),
+            (False, "ok"),
+        )
+
+        invalid_payloads = [
+            None,
+            "",
+            "   ",
+            "not json SECRET_PAYLOAD",
+            '{"match": "false", "reason": "string bool"}',
+            '{"reason": "missing match"}',
+            "[true]",
+        ]
+        for payload in invalid_payloads:
+            with self.assertRaises(gdrive_sorter.ClassificationError) as ctx:
+                gdrive_sorter.parse_classifier_response(payload)
+            self.assertNotIn("SECRET_PAYLOAD", str(ctx.exception))
+
+    def test_classifier_error_fails_closed_without_falling_through(self):
+        class FailingClassifier:
+            def extract_text_from_bytes(self, data, mime_type, filename):
+                return ""
+
+            def classify(self, **kwargs):
+                return gdrive_sorter.parse_classifier_response('{"match": "false"}')
+
+        files = [
+            {
+                "id": "f_dual",
+                "name": "doc.txt",
+                "mimeType": "text/plain",
+                "parents": ["fld_src"],
+            }
+        ]
+        drive = FakeDrive(
+            files,
+            folders=self._folders(),
+            contents={"f_dual": b"Recipient Alpha routine summary."},
+        )
+        decisions = gdrive_sorter.process_files(
+            drive=drive,
+            classifier=FailingClassifier(),
+            source_folder_id="fld_src",
+            rules=make_test_rules(),
+            tax_year="2026",
+            dry_run=False,
+        )
+        self.assertEqual(len(decisions), 1)
+        self.assertIsNone(decisions[0].matched_rule)
+        self.assertFalse(decisions[0].moved)
+        self.assertTrue(
+            decisions[0].error.startswith("ClassificationError:")
+        )
+        self.assertEqual(drive.moves, [])
+
+    def test_load_rules_rejects_scalar_patterns_and_regex_patterns(self):
+        bad_configs = [
+            """
+rules:
+  - id: bad-scalar-patterns
+    type: text_match
+    target_folder_id: "fld_1"
+    patterns: W-2
+""",
+            """
+rules:
+  - id: bad-scalar-regex
+    type: hybrid_match
+    target_folder_id: "fld_2"
+    regex_patterns: "form-1095"
+""",
+            """
+rules:
+  - id: bad-element-type
+    type: text_match
+    target_folder_id: "fld_3"
+    patterns: [123]
+""",
+        ]
+        for cfg in bad_configs:
+            with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as tf:
+                tf.write(cfg)
+                path = tf.name
+            try:
+                with self.assertRaises(ValueError) as ctx:
+                    gdrive_sorter.load_rules(path)
+                self.assertIn("bad-", str(ctx.exception))
+            finally:
+                os.unlink(path)
+
+    def test_malformed_pdf_error_sanitized_in_logs_and_report(self):
+        tz = ZoneInfo("America/New_York")
+        started = datetime(2026, 12, 20, 3, 0, tzinfo=tz)
+        ended = datetime(2026, 12, 20, 3, 1, tzinfo=tz)
+        files = [
+            {
+                "id": "f_bad_pdf",
+                "name": "corrupt.pdf",
+                "mimeType": gdrive_sorter.PDF_MIME,
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/f_bad_pdf/view",
+            }
+        ]
+        drive = FakeDrive(
+            files,
+            folders=self._folders(),
+            contents={"f_bad_pdf": b"%PDF-1.4\nBT (SECRET42) Tj @ ET"},
+        )
+
+        class FakePdfReadError(Exception):
+            pass
+
+        class FakePdfReader:
+            def __init__(self, stream):
+                raise FakePdfReadError("Unexpected token SECRET42 in stream")
+
+        fake_pypdf = types.SimpleNamespace(PdfReader=FakePdfReader)
+        captured_records: list[logging.LogRecord] = []
+
+        class CaptureHandler(logging.Handler):
+            def emit(self, record):
+                captured_records.append(record)
+
+        root_logger = logging.getLogger()
+        handler = CaptureHandler(level=logging.WARNING)
+        root_logger.addHandler(handler)
+        try:
+            with patch.dict(sys.modules, {"pypdf": fake_pypdf}):
+                decisions = gdrive_sorter.process_files(
+                    drive=drive,
+                    classifier=FakeClassifier(),
+                    source_folder_id="fld_src",
+                    rules=make_test_rules(),
+                    tax_year="2026",
+                    dry_run=False,
+                )
+        finally:
+            root_logger.removeHandler(handler)
+
+        self.assertEqual(len(decisions), 1)
+        self.assertFalse(decisions[0].moved)
+        self.assertEqual(
+            decisions[0].error, "ContentExtractionError: PDF text extraction failed"
+        )
+        self.assertNotIn("SECRET42", decisions[0].error)
+        self.assertTrue(captured_records)
+        for rec in captured_records:
+            self.assertNotIn("SECRET42", rec.getMessage())
+
+        report = gdrive_sorter.format_report_markdown(
+            decisions, started_at=started, ended_at=ended, dry_run=False
+        )
+        self.assertIn("ContentExtractionError: PDF text extraction failed", report)
+        self.assertNotIn("SECRET42", report)
+        self.assertEqual(drive.moves, [])
+
+    def test_pypdf_warnings_do_not_leak_document_text(self):
+        files = [
+            {
+                "id": "f_warn_pdf",
+                "name": "warn.pdf",
+                "mimeType": gdrive_sorter.PDF_MIME,
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/f_warn_pdf/view",
+            }
+        ]
+        drive = FakeDrive(
+            files,
+            folders=self._folders(),
+            contents={"f_warn_pdf": b"%PDF-1.4\nBT (SECRET42) Tj @ ET"},
+        )
+        pypdf_page_logger = logging.getLogger("pypdf._page")
+
+        class FakePage:
+            def extract_text(self):
+                pypdf_page_logger.warning("Stream error BT (SECRET42) Tj @ ET")
+                warnings.warn("SECRET42 warning", UserWarning)
+                return ""
+
+        class FakePdfReader:
+            def __init__(self, stream):
+                logging.getLogger("pypdf").warning("Header SECRET42")
+                self.pages = [FakePage()]
+
+        fake_pypdf = types.SimpleNamespace(PdfReader=FakePdfReader)
+        captured_records: list[logging.LogRecord] = []
+
+        class CaptureHandler(logging.Handler):
+            def emit(self, record):
+                captured_records.append(record)
+
+        root_logger = logging.getLogger()
+        pypdf_root = logging.getLogger("pypdf")
+        prev_level = root_logger.level
+        prev_pypdf_prop = pypdf_root.propagate
+        handler = CaptureHandler(level=logging.DEBUG)
+        root_logger.addHandler(handler)
+        root_logger.setLevel(logging.DEBUG)
+        classifier = FakeClassifier(
+            ocr_map={"warn.pdf": "Recipient Alpha routine notice."}
+        )
+        try:
+            with (
+                patch.dict(sys.modules, {"pypdf": fake_pypdf}),
+                warnings.catch_warnings(record=True) as caught_warnings,
+            ):
+                warnings.simplefilter("always")
+                decisions = gdrive_sorter.process_files(
+                    drive=drive,
+                    classifier=classifier,
+                    source_folder_id="fld_src",
+                    rules=make_test_rules(),
+                    tax_year="2026",
+                    dry_run=False,
+                )
+        finally:
+            root_logger.removeHandler(handler)
+            root_logger.setLevel(prev_level)
+
+        self.assertEqual(len(decisions), 1)
+        self.assertEqual(decisions[0].error, "")
+        self.assertEqual(decisions[0].matched_rule.rule_id, "subrule-1")
+        for rec in captured_records:
+            self.assertNotIn("SECRET42", rec.getMessage())
+        for w in caught_warnings:
+            self.assertNotIn("SECRET42", str(w.message))
+        self.assertEqual(pypdf_root.propagate, prev_pypdf_prop)
+        self.assertFalse(pypdf_root.disabled)
+
+
+if __name__ == "__main__":
+    unittest.main()
