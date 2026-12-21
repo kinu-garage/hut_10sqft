@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 from dataclasses import dataclass, field
 from datetime import datetime
 import io
@@ -25,9 +26,10 @@ import logging
 import os
 import re
 import sys
-from typing import Any, Protocol
+from typing import Any, Iterator, Protocol
 import urllib.error
 import urllib.request
+import warnings
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -442,18 +444,57 @@ def load_rules(config_path: str) -> list[Rule]:
     return rules
 
 
+@contextlib.contextmanager
+def _suppress_pypdf_diagnostics() -> Iterator[None]:
+    """Suppress pypdf logger output and warnings that may include PDF text."""
+    pypdf_logger = logging.getLogger("pypdf")
+    saved_root = (
+        pypdf_logger.level,
+        pypdf_logger.propagate,
+        list(pypdf_logger.handlers),
+        pypdf_logger.disabled,
+    )
+    saved_children: list[tuple[logging.Logger, bool, bool]] = []
+    for name, obj in list(logging.Logger.manager.loggerDict.items()):
+        if isinstance(obj, logging.Logger) and (
+            name == "pypdf" or name.startswith("pypdf.")
+        ):
+            saved_children.append((obj, obj.disabled, obj.propagate))
+            obj.disabled = True
+            obj.propagate = False
+
+    pypdf_logger.setLevel(logging.CRITICAL + 1)
+    pypdf_logger.propagate = False
+    pypdf_logger.handlers = [logging.NullHandler()]
+    pypdf_logger.disabled = True
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            yield
+    finally:
+        pypdf_logger.setLevel(saved_root[0])
+        pypdf_logger.propagate = saved_root[1]
+        pypdf_logger.handlers = saved_root[2]
+        pypdf_logger.disabled = saved_root[3]
+        for child, prev_disabled, prev_propagate in saved_children:
+            child.disabled = prev_disabled
+            child.propagate = prev_propagate
+
+
 def extract_pdf_text(data: bytes) -> str:
     """Extract text from PDF bytes using pypdf."""
     from pypdf import PdfReader
 
     try:
-        reader = PdfReader(io.BytesIO(data))
-        chunks: list[str] = []
-        for page in reader.pages:
-            page_text = page.extract_text() or ""
-            if page_text:
-                chunks.append(page_text)
-        return "\n".join(chunks).strip()
+        with _suppress_pypdf_diagnostics():
+            reader = PdfReader(io.BytesIO(data))
+            chunks: list[str] = []
+            for page in reader.pages:
+                page_text = page.extract_text() or ""
+                if page_text:
+                    chunks.append(page_text)
+            return "\n".join(chunks).strip()
     except Exception:
         raise ContentExtractionError("PDF text extraction failed") from None
 

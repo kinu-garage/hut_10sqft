@@ -17,10 +17,14 @@
 from __future__ import annotations
 
 from datetime import datetime
+import logging
 import os
+import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
+import warnings
 from zoneinfo import ZoneInfo
 
 from hut_10sqft_lib import gdrive_sorter
@@ -548,37 +552,122 @@ rules:
         class FakePdfReadError(Exception):
             pass
 
-        with (
-            patch.object(
-                gdrive_sorter,
-                "extract_pdf_text",
-                side_effect=FakePdfReadError("Unexpected token SECRET42 in stream"),
-            ),
-            self.assertLogs("drive_sorter", level="ERROR") as logs,
-        ):
-            decisions = gdrive_sorter.process_files(
-                drive=drive,
-                classifier=FakeClassifier(),
-                source_folder_id="fld_src",
-                rules=make_test_rules(),
-                tax_year="2026",
-                dry_run=False,
-            )
+        class FakePdfReader:
+            def __init__(self, stream):
+                raise FakePdfReadError("Unexpected token SECRET42 in stream")
+
+        fake_pypdf = types.SimpleNamespace(PdfReader=FakePdfReader)
+        captured_records: list[logging.LogRecord] = []
+
+        class CaptureHandler(logging.Handler):
+            def emit(self, record):
+                captured_records.append(record)
+
+        root_logger = logging.getLogger()
+        handler = CaptureHandler(level=logging.WARNING)
+        root_logger.addHandler(handler)
+        try:
+            with patch.dict(sys.modules, {"pypdf": fake_pypdf}):
+                decisions = gdrive_sorter.process_files(
+                    drive=drive,
+                    classifier=FakeClassifier(),
+                    source_folder_id="fld_src",
+                    rules=make_test_rules(),
+                    tax_year="2026",
+                    dry_run=False,
+                )
+        finally:
+            root_logger.removeHandler(handler)
 
         self.assertEqual(len(decisions), 1)
         self.assertFalse(decisions[0].moved)
         self.assertEqual(
-            decisions[0].error, "FakePdfReadError during file processing"
+            decisions[0].error, "ContentExtractionError: PDF text extraction failed"
         )
         self.assertNotIn("SECRET42", decisions[0].error)
-        self.assertNotIn("SECRET42", "\n".join(logs.output))
+        self.assertTrue(captured_records)
+        for rec in captured_records:
+            self.assertNotIn("SECRET42", rec.getMessage())
 
         report = gdrive_sorter.format_report_markdown(
             decisions, started_at=started, ended_at=ended, dry_run=False
         )
-        self.assertIn("FakePdfReadError during file processing", report)
+        self.assertIn("ContentExtractionError: PDF text extraction failed", report)
         self.assertNotIn("SECRET42", report)
         self.assertEqual(drive.moves, [])
+
+    def test_pypdf_warnings_do_not_leak_document_text(self):
+        files = [
+            {
+                "id": "f_warn_pdf",
+                "name": "warn.pdf",
+                "mimeType": gdrive_sorter.PDF_MIME,
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/f_warn_pdf/view",
+            }
+        ]
+        drive = FakeDrive(
+            files,
+            folders=self._folders(),
+            contents={"f_warn_pdf": b"%PDF-1.4\nBT (SECRET42) Tj @ ET"},
+        )
+        pypdf_page_logger = logging.getLogger("pypdf._page")
+
+        class FakePage:
+            def extract_text(self):
+                pypdf_page_logger.warning("Stream error BT (SECRET42) Tj @ ET")
+                warnings.warn("SECRET42 warning", UserWarning)
+                return ""
+
+        class FakePdfReader:
+            def __init__(self, stream):
+                logging.getLogger("pypdf").warning("Header SECRET42")
+                self.pages = [FakePage()]
+
+        fake_pypdf = types.SimpleNamespace(PdfReader=FakePdfReader)
+        captured_records: list[logging.LogRecord] = []
+
+        class CaptureHandler(logging.Handler):
+            def emit(self, record):
+                captured_records.append(record)
+
+        root_logger = logging.getLogger()
+        pypdf_root = logging.getLogger("pypdf")
+        prev_level = root_logger.level
+        prev_pypdf_prop = pypdf_root.propagate
+        handler = CaptureHandler(level=logging.DEBUG)
+        root_logger.addHandler(handler)
+        root_logger.setLevel(logging.DEBUG)
+        classifier = FakeClassifier(
+            ocr_map={"warn.pdf": "Recipient Alpha routine notice."}
+        )
+        try:
+            with (
+                patch.dict(sys.modules, {"pypdf": fake_pypdf}),
+                warnings.catch_warnings(record=True) as caught_warnings,
+            ):
+                warnings.simplefilter("always")
+                decisions = gdrive_sorter.process_files(
+                    drive=drive,
+                    classifier=classifier,
+                    source_folder_id="fld_src",
+                    rules=make_test_rules(),
+                    tax_year="2026",
+                    dry_run=False,
+                )
+        finally:
+            root_logger.removeHandler(handler)
+            root_logger.setLevel(prev_level)
+
+        self.assertEqual(len(decisions), 1)
+        self.assertEqual(decisions[0].error, "")
+        self.assertEqual(decisions[0].matched_rule.rule_id, "subrule-1")
+        for rec in captured_records:
+            self.assertNotIn("SECRET42", rec.getMessage())
+        for w in caught_warnings:
+            self.assertNotIn("SECRET42", str(w.message))
+        self.assertEqual(pypdf_root.propagate, prev_pypdf_prop)
+        self.assertFalse(pypdf_root.disabled)
 
 
 if __name__ == "__main__":
