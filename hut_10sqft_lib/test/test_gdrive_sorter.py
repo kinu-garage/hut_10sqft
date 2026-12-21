@@ -430,6 +430,156 @@ rules:
         )
         self.assertEqual((owner, repo, num), ("org-name", "repo-name", 609))
 
+    def test_parse_classifier_response_strict_validation(self):
+        self.assertEqual(
+            gdrive_sorter.parse_classifier_response('{"match": true, "reason": "bill"}'),
+            (True, "bill"),
+        )
+        self.assertEqual(
+            gdrive_sorter.parse_classifier_response('{"match": false, "reason": "ok"}'),
+            (False, "ok"),
+        )
+
+        invalid_payloads = [
+            None,
+            "",
+            "   ",
+            "not json SECRET_PAYLOAD",
+            '{"match": "false", "reason": "string bool"}',
+            '{"reason": "missing match"}',
+            "[true]",
+        ]
+        for payload in invalid_payloads:
+            with self.assertRaises(gdrive_sorter.ClassificationError) as ctx:
+                gdrive_sorter.parse_classifier_response(payload)
+            self.assertNotIn("SECRET_PAYLOAD", str(ctx.exception))
+
+    def test_classifier_error_fails_closed_without_falling_through(self):
+        class FailingClassifier:
+            def extract_text_from_bytes(self, data, mime_type, filename):
+                return ""
+
+            def classify(self, **kwargs):
+                return gdrive_sorter.parse_classifier_response('{"match": "false"}')
+
+        files = [
+            {
+                "id": "f_dual",
+                "name": "doc.txt",
+                "mimeType": "text/plain",
+                "parents": ["fld_src"],
+            }
+        ]
+        drive = FakeDrive(
+            files,
+            folders=self._folders(),
+            contents={"f_dual": b"Recipient Alpha routine summary."},
+        )
+        decisions = gdrive_sorter.process_files(
+            drive=drive,
+            classifier=FailingClassifier(),
+            source_folder_id="fld_src",
+            rules=make_test_rules(),
+            tax_year="2026",
+            dry_run=False,
+        )
+        self.assertEqual(len(decisions), 1)
+        self.assertIsNone(decisions[0].matched_rule)
+        self.assertFalse(decisions[0].moved)
+        self.assertTrue(
+            decisions[0].error.startswith("ClassificationError:")
+        )
+        self.assertEqual(drive.moves, [])
+
+    def test_load_rules_rejects_scalar_patterns_and_regex_patterns(self):
+        bad_configs = [
+            """
+rules:
+  - id: bad-scalar-patterns
+    type: text_match
+    target_folder_id: "fld_1"
+    patterns: W-2
+""",
+            """
+rules:
+  - id: bad-scalar-regex
+    type: hybrid_match
+    target_folder_id: "fld_2"
+    regex_patterns: "form-1095"
+""",
+            """
+rules:
+  - id: bad-element-type
+    type: text_match
+    target_folder_id: "fld_3"
+    patterns: [123]
+""",
+        ]
+        for cfg in bad_configs:
+            with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as tf:
+                tf.write(cfg)
+                path = tf.name
+            try:
+                with self.assertRaises(ValueError) as ctx:
+                    gdrive_sorter.load_rules(path)
+                self.assertIn("bad-", str(ctx.exception))
+            finally:
+                os.unlink(path)
+
+    def test_malformed_pdf_error_sanitized_in_logs_and_report(self):
+        tz = ZoneInfo("America/New_York")
+        started = datetime(2026, 12, 20, 3, 0, tzinfo=tz)
+        ended = datetime(2026, 12, 20, 3, 1, tzinfo=tz)
+        files = [
+            {
+                "id": "f_bad_pdf",
+                "name": "corrupt.pdf",
+                "mimeType": gdrive_sorter.PDF_MIME,
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/f_bad_pdf/view",
+            }
+        ]
+        drive = FakeDrive(
+            files,
+            folders=self._folders(),
+            contents={"f_bad_pdf": b"%PDF-1.4\nBT (SECRET42) Tj @ ET"},
+        )
+
+        class FakePdfReadError(Exception):
+            pass
+
+        with (
+            patch.object(
+                gdrive_sorter,
+                "extract_pdf_text",
+                side_effect=FakePdfReadError("Unexpected token SECRET42 in stream"),
+            ),
+            self.assertLogs("drive_sorter", level="ERROR") as logs,
+        ):
+            decisions = gdrive_sorter.process_files(
+                drive=drive,
+                classifier=FakeClassifier(),
+                source_folder_id="fld_src",
+                rules=make_test_rules(),
+                tax_year="2026",
+                dry_run=False,
+            )
+
+        self.assertEqual(len(decisions), 1)
+        self.assertFalse(decisions[0].moved)
+        self.assertEqual(
+            decisions[0].error, "FakePdfReadError during file processing"
+        )
+        self.assertNotIn("SECRET42", decisions[0].error)
+        self.assertNotIn("SECRET42", "\n".join(logs.output))
+
+        report = gdrive_sorter.format_report_markdown(
+            decisions, started_at=started, ended_at=ended, dry_run=False
+        )
+        self.assertIn("FakePdfReadError during file processing", report)
+        self.assertNotIn("SECRET42", report)
+        self.assertEqual(drive.moves, [])
+
 
 if __name__ == "__main__":
     unittest.main()

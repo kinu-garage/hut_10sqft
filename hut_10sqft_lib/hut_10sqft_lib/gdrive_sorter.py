@@ -45,6 +45,18 @@ DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 LOGGER = logging.getLogger("drive_sorter")
 
 
+class SanitizedSorterError(RuntimeError):
+    """Exception whose message is guaranteed not to contain document text."""
+
+
+class ClassificationError(SanitizedSorterError):
+    """Raised when the LLM classifier returns an empty or invalid response."""
+
+
+class ContentExtractionError(SanitizedSorterError):
+    """Raised when extracting content from a file fails."""
+
+
 class DriveClient(Protocol):
     """Minimal Google Drive operations used by the sorter."""
 
@@ -324,12 +336,48 @@ class GeminiAdapter:
             contents=contents,
             config=config,
         )
-        raw_json = (response.text or "{}").strip()
-        try:
-            parsed = json.loads(raw_json)
-        except json.JSONDecodeError:
-            return False, "invalid JSON from Gemini classifier"
-        return bool(parsed.get("match", False)), str(parsed.get("reason", ""))[:120]
+        return parse_classifier_response(response.text)
+
+
+def parse_classifier_response(raw_text: str | None) -> tuple[bool, str]:
+    """Validate and parse strict JSON output {"match": bool, "reason": str}."""
+    if raw_text is None or not raw_text.strip():
+        raise ClassificationError("classifier returned empty response")
+    try:
+        parsed = json.loads(raw_text.strip())
+    except json.JSONDecodeError:
+        raise ClassificationError("classifier returned invalid JSON") from None
+    if not isinstance(parsed, dict) or "match" not in parsed:
+        raise ClassificationError(
+            "classifier response must be a JSON object with a boolean 'match' field"
+        )
+    match_val = parsed["match"]
+    if not isinstance(match_val, bool):
+        raise ClassificationError(
+            "classifier response must be a JSON object with a boolean 'match' field"
+        )
+    reason_raw = parsed.get("reason", "")
+    reason = reason_raw[:120] if isinstance(reason_raw, str) else ""
+    return match_val, reason
+
+
+def _parse_pattern_list(item: dict[str, Any], field_name: str, rule_id: str) -> list[str]:
+    """Validate an optional pattern list field without iterating scalar strings."""
+    raw_val = item.get(field_name)
+    if raw_val is None:
+        return []
+    if not isinstance(raw_val, list) or not all(isinstance(el, str) for el in raw_val):
+        raise ValueError(
+            f"Rule '{rule_id}' field '{field_name}' must be a list of strings"
+        )
+    return list(raw_val)
+
+
+def _sanitize_error(exc: Exception) -> str:
+    """Return a safe error description that never leaks document or response text."""
+    if isinstance(exc, SanitizedSorterError):
+        return f"{type(exc).__name__}: {exc}"
+    return f"{type(exc).__name__} during file processing"
 
 
 def expand_env_vars(value: str) -> str:
@@ -376,6 +424,8 @@ def load_rules(config_path: str) -> list[Rule]:
                 f"Rule '{rule_id}' has invalid subfolder_mode '{subfolder_mode}'"
             )
         target_id = expand_env_vars(str(item["target_folder_id"]))
+        patterns = _parse_pattern_list(item, "patterns", rule_id)
+        regex_patterns = _parse_pattern_list(item, "regex_patterns", rule_id)
         rules.append(
             Rule(
                 rule_id=rule_id,
@@ -383,8 +433,8 @@ def load_rules(config_path: str) -> list[Rule]:
                 target_folder_id=target_id,
                 report_section=report_section,
                 prompt=str(item.get("prompt", "")),
-                patterns=[str(p) for p in item.get("patterns", [])],
-                regex_patterns=[str(p) for p in item.get("regex_patterns", [])],
+                patterns=patterns,
+                regex_patterns=regex_patterns,
                 subfolder_mode=subfolder_mode,
                 target_folder_name=str(item.get("target_folder_name", "")),
             )
@@ -396,13 +446,16 @@ def extract_pdf_text(data: bytes) -> str:
     """Extract text from PDF bytes using pypdf."""
     from pypdf import PdfReader
 
-    reader = PdfReader(io.BytesIO(data))
-    chunks: list[str] = []
-    for page in reader.pages:
-        page_text = page.extract_text() or ""
-        if page_text:
-            chunks.append(page_text)
-    return "\n".join(chunks).strip()
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        chunks: list[str] = []
+        for page in reader.pages:
+            page_text = page.extract_text() or ""
+            if page_text:
+                chunks.append(page_text)
+        return "\n".join(chunks).strip()
+    except Exception:
+        raise ContentExtractionError("PDF text extraction failed") from None
 
 
 def extract_file_content(
@@ -649,7 +702,7 @@ def process_files(
                     dest_id,
                 )
         except Exception as exc:
-            decision.error = f"{type(exc).__name__}: {exc}"
+            decision.error = _sanitize_error(exc)
             LOGGER.error(
                 "ERROR | file='%s' (%s) | %s", filename, file_id, decision.error
             )
