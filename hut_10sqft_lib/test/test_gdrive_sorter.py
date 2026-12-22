@@ -669,6 +669,270 @@ rules:
         self.assertEqual(pypdf_root.propagate, prev_pypdf_prop)
         self.assertFalse(pypdf_root.disabled)
 
+    def test_default_model_and_cli_max_files_arg(self):
+        self.assertEqual(gdrive_sorter.DEFAULT_GEMINI_MODEL, "gemini-3.8-flash")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GEMINI_MODEL", None)
+            parser = gdrive_sorter.build_arg_parser()
+            parsed_default = parser.parse_args(["--config", "c.yaml"])
+            self.assertEqual(parsed_default.gemini_model, "gemini-3.8-flash")
+            self.assertIsNone(parsed_default.max_files)
+
+        parsed_max = parser.parse_args(["--config", "c.yaml", "--max-files", "5"])
+        self.assertEqual(parsed_max.max_files, 5)
+
+        for bad_val in ("0", "-2", "abc"):
+            with self.assertRaises(SystemExit) as ctx:
+                parser.parse_args(["--config", "c.yaml", "--max-files", bad_val])
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_gemini_adapter_http_error_classification_and_sanitization(self):
+        class FakeApiError(Exception):
+            def __init__(self, code: int, message: str) -> None:
+                super().__init__(message)
+                self.code = code
+
+        def make_fake_genai(exc_to_raise: Exception):
+            class FakeModels:
+                def generate_content(self, **kwargs):
+                    raise exc_to_raise
+
+            class FakeClient:
+                def __init__(self, api_key: str) -> None:
+                    self.models = FakeModels()
+
+            class FakeGenerateContentConfig:
+                def __init__(self, **kwargs) -> None:
+                    pass
+
+            class FakePart:
+                @staticmethod
+                def from_bytes(*, data: bytes, mime_type: str):
+                    return {"data": data, "mime_type": mime_type}
+
+            fake_types = types.SimpleNamespace(
+                GenerateContentConfig=FakeGenerateContentConfig,
+                Part=FakePart,
+            )
+            fake_genai = types.SimpleNamespace(Client=FakeClient, types=fake_types)
+            fake_google = types.SimpleNamespace(genai=fake_genai)
+            return {
+                "google": fake_google,
+                "google.genai": fake_genai,
+                "google.genai.types": fake_types,
+            }
+
+        for fatal_code in (401, 403, 404):
+            err = FakeApiError(fatal_code, f"SECRET_API_DETAIL code {fatal_code}")
+            with patch.dict(sys.modules, make_fake_genai(err)):
+                adapter = gdrive_sorter.GeminiAdapter("k", model="gemini-3.8-flash")
+                with self.assertRaises(gdrive_sorter.FatalClassifierError) as ctx_cls:
+                    adapter.classify(
+                        filename="doc.txt",
+                        text="hello",
+                        prompt="Classify",
+                    )
+                self.assertIn(f"HTTP {fatal_code}", str(ctx_cls.exception))
+                self.assertIn("gemini-3.8-flash", str(ctx_cls.exception))
+                self.assertNotIn("SECRET_API_DETAIL", str(ctx_cls.exception))
+
+                with self.assertRaises(gdrive_sorter.FatalClassifierError) as ctx_ocr:
+                    adapter.extract_text_from_bytes(
+                        b"pdfbytes", "application/pdf", "scan.pdf"
+                    )
+                self.assertIn(f"HTTP {fatal_code}", str(ctx_ocr.exception))
+                self.assertIn("gemini-3.8-flash", str(ctx_ocr.exception))
+                self.assertNotIn("SECRET_API_DETAIL", str(ctx_ocr.exception))
+
+        rate_err = FakeApiError(429, "SECRET_API_DETAIL quota exceeded")
+        with patch.dict(sys.modules, make_fake_genai(rate_err)):
+            adapter = gdrive_sorter.GeminiAdapter("k", model="gemini-3.8-flash")
+            with self.assertRaises(gdrive_sorter.ClassificationError) as ctx_rate_cls:
+                adapter.classify(filename="doc.txt", text="hello", prompt="Classify")
+            self.assertNotIsInstance(
+                ctx_rate_cls.exception, gdrive_sorter.FatalClassifierError
+            )
+            self.assertIn("HTTP 429", str(ctx_rate_cls.exception))
+            self.assertNotIn("SECRET_API_DETAIL", str(ctx_rate_cls.exception))
+
+            with self.assertRaises(gdrive_sorter.ClassificationError) as ctx_rate_ocr:
+                adapter.extract_text_from_bytes(
+                    b"imgbytes", "image/png", "scan.png"
+                )
+            self.assertNotIsInstance(
+                ctx_rate_ocr.exception, gdrive_sorter.FatalClassifierError
+            )
+            self.assertIn("HTTP 429", str(ctx_rate_ocr.exception))
+            self.assertNotIn("SECRET_API_DETAIL", str(ctx_rate_ocr.exception))
+
+    def test_process_files_aborts_immediately_on_fatal_classifier_error(self):
+        class FatalOnFirstClassifyClassifier(FakeClassifier):
+            def classify(
+                self,
+                *,
+                filename: str,
+                text: str,
+                prompt: str,
+                raw_bytes=None,
+                mime_type=None,
+            ):
+                self.classify_calls.append((filename, prompt[:20]))
+                raise gdrive_sorter.FatalClassifierError(
+                    "Gemini API returned HTTP 404 for model 'gemini-3.8-flash'"
+                )
+
+        class FatalOnOcrClassifier(FakeClassifier):
+            def extract_text_from_bytes(
+                self, data: bytes, mime_type: str, filename: str
+            ) -> str:
+                self.classify_calls.append(("ocr:" + filename, ""))
+                raise gdrive_sorter.FatalClassifierError(
+                    "Gemini API returned HTTP 401 for model 'gemini-3.8-flash'"
+                )
+
+        files = [
+            {
+                "id": "f1",
+                "name": "first.png",
+                "mimeType": "image/png",
+                "parents": ["fld_src"],
+            },
+            {
+                "id": "f2",
+                "name": "second.txt",
+                "mimeType": "text/plain",
+                "parents": ["fld_src"],
+            },
+        ]
+        contents = {
+            "f1": b"fake-image-bytes",
+            "f2": b"Recipient Alpha informational update.",
+        }
+
+        for cls_factory in (FatalOnFirstClassifyClassifier, FatalOnOcrClassifier):
+            if cls_factory is FatalOnFirstClassifyClassifier:
+                test_files = [
+                    {
+                        "id": "f1",
+                        "name": "first.txt",
+                        "mimeType": "text/plain",
+                        "parents": ["fld_src"],
+                    },
+                    files[1],
+                ]
+                test_contents = {"f1": b"Some mail", "f2": contents["f2"]}
+            else:
+                test_files = files
+                test_contents = contents
+
+            drive = FakeDrive(
+                test_files, folders=self._folders(), contents=test_contents
+            )
+            classifier = cls_factory()
+            decisions = gdrive_sorter.process_files(
+                drive=drive,
+                classifier=classifier,
+                source_folder_id="fld_src",
+                rules=make_test_rules(),
+                tax_year="2026",
+                dry_run=True,
+            )
+            self.assertEqual(len(decisions), 1)
+            self.assertEqual(decisions[0].file_id, "f1")
+            self.assertTrue(decisions[0].error.startswith("FatalClassifierError:"))
+            self.assertEqual(len(classifier.classify_calls), 1)
+
+    def test_process_files_continues_on_non_fatal_classification_error(self):
+        class FlakyFirstClassifier(FakeClassifier):
+            def classify(
+                self,
+                *,
+                filename: str,
+                text: str,
+                prompt: str,
+                raw_bytes=None,
+                mime_type=None,
+            ):
+                self.classify_calls.append((filename, prompt[:20]))
+                if filename == "first.txt":
+                    raise gdrive_sorter.ClassificationError("HTTP 429 transient")
+                return super().classify(
+                    filename=filename,
+                    text=text,
+                    prompt=prompt,
+                    raw_bytes=raw_bytes,
+                    mime_type=mime_type,
+                )
+
+        files = [
+            {
+                "id": "f1",
+                "name": "first.txt",
+                "mimeType": "text/plain",
+                "parents": ["fld_src"],
+            },
+            {
+                "id": "f2",
+                "name": "second.txt",
+                "mimeType": "text/plain",
+                "parents": ["fld_src"],
+            },
+        ]
+        drive = FakeDrive(
+            files,
+            folders=self._folders(),
+            contents={
+                "f1": b"First file",
+                "f2": b"Recipient Alpha bill due notice.",
+            },
+        )
+        decisions = gdrive_sorter.process_files(
+            drive=drive,
+            classifier=FlakyFirstClassifier(),
+            source_folder_id="fld_src",
+            rules=make_test_rules(),
+            tax_year="2026",
+            dry_run=True,
+        )
+        self.assertEqual(len(decisions), 2)
+        self.assertTrue(decisions[0].error.startswith("ClassificationError:"))
+        self.assertEqual(decisions[1].error, "")
+        self.assertEqual(decisions[1].matched_rule.rule_id, "rule-1")
+
+    def test_process_files_max_files_limit_and_validation(self):
+        files = [
+            {
+                "id": f"f{i}",
+                "name": f"doc{i}.txt",
+                "mimeType": "text/plain",
+                "parents": ["fld_src"],
+            }
+            for i in range(1, 5)
+        ]
+        contents = {f"f{i}": b"Recipient Alpha informational." for i in range(1, 5)}
+        drive = FakeDrive(files, folders=self._folders(), contents=contents)
+        decisions = gdrive_sorter.process_files(
+            drive=drive,
+            classifier=FakeClassifier(),
+            source_folder_id="fld_src",
+            rules=make_test_rules(),
+            tax_year="2026",
+            dry_run=True,
+            max_files=2,
+        )
+        self.assertEqual([d.file_id for d in decisions], ["f1", "f2"])
+
+        with self.assertRaises(ValueError):
+            gdrive_sorter.process_files(
+                drive=drive,
+                classifier=FakeClassifier(),
+                source_folder_id="fld_src",
+                rules=make_test_rules(),
+                tax_year="2026",
+                dry_run=True,
+                max_files=0,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
