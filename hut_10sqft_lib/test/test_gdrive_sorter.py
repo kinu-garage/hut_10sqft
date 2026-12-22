@@ -671,10 +671,12 @@ rules:
 
     def test_default_model_and_cli_max_files_arg(self):
         self.assertEqual(gdrive_sorter.DEFAULT_GEMINI_MODEL, "gemini-3.8-flash")
-        parser = gdrive_sorter.build_arg_parser()
-        parsed_default = parser.parse_args(["--config", "c.yaml"])
-        self.assertEqual(parsed_default.gemini_model, "gemini-3.8-flash")
-        self.assertIsNone(parsed_default.max_files)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GEMINI_MODEL", None)
+            parser = gdrive_sorter.build_arg_parser()
+            parsed_default = parser.parse_args(["--config", "c.yaml"])
+            self.assertEqual(parsed_default.gemini_model, "gemini-3.8-flash")
+            self.assertIsNone(parsed_default.max_files)
 
         parsed_max = parser.parse_args(["--config", "c.yaml", "--max-files", "5"])
         self.assertEqual(parsed_max.max_files, 5)
