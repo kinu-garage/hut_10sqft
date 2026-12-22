@@ -42,7 +42,8 @@ PDF_MIME = "application/pdf"
 IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp"}
 MAX_MULTIMODAL_BYTES = 15 * 1024 * 1024
 MIN_PDF_TEXT_CHARS = 40
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+FATAL_API_STATUS_CODES = frozenset({401, 403, 404})
 
 LOGGER = logging.getLogger("drive_sorter")
 
@@ -53,6 +54,10 @@ class SanitizedSorterError(RuntimeError):
 
 class ClassificationError(SanitizedSorterError):
     """Raised when the LLM classifier returns an empty or invalid response."""
+
+
+class FatalClassifierError(SanitizedSorterError):
+    """Raised on non-recoverable LLM API errors (e.g., invalid key or model)."""
 
 
 class ContentExtractionError(SanitizedSorterError):
@@ -275,6 +280,14 @@ class GoogleDriveAdapter:
         return self._service.files().update(**kwargs).execute()
 
 
+def _extract_http_status_code(exc: Exception) -> int | None:
+    """Return integer HTTP status code from SDK exceptions when present."""
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and not isinstance(code, bool):
+        return code
+    return None
+
+
 class GeminiAdapter:
     """Google Gemini API wrapper using google-genai with structured JSON outputs."""
 
@@ -283,6 +296,25 @@ class GeminiAdapter:
 
         self._client = genai.Client(api_key=api_key)
         self._model = model
+
+    def _generate_content(self, **kwargs: Any) -> Any:
+        try:
+            return self._client.models.generate_content(
+                model=self._model,
+                **kwargs,
+            )
+        except Exception as exc:
+            code = _extract_http_status_code(exc)
+            if code in FATAL_API_STATUS_CODES:
+                raise FatalClassifierError(
+                    f"Gemini API returned HTTP {code} for model '{self._model}' "
+                    "(verify GEMINI_API_KEY and GEMINI_MODEL)"
+                ) from None
+            if code is not None:
+                raise ClassificationError(
+                    f"Gemini API returned HTTP {code} for model '{self._model}'"
+                ) from None
+            raise
 
     def extract_text_from_bytes(
         self, data: bytes, mime_type: str, filename: str
@@ -296,10 +328,7 @@ class GeminiAdapter:
             f"Extract all readable text verbatim from this document ({filename}). "
             "Return only the extracted text without commentary."
         )
-        response = self._client.models.generate_content(
-            model=self._model,
-            contents=[prompt, part],
-        )
+        response = self._generate_content(contents=[prompt, part])
         return (response.text or "").strip()
 
     def classify(
@@ -333,11 +362,7 @@ class GeminiAdapter:
             response_mime_type="application/json",
             temperature=0.0,
         )
-        response = self._client.models.generate_content(
-            model=self._model,
-            contents=contents,
-            config=config,
-        )
+        response = self._generate_content(contents=contents, config=config)
         return parse_classifier_response(response.text)
 
 
@@ -680,10 +705,21 @@ def process_files(
     rules: list[Rule],
     tax_year: str,
     dry_run: bool,
+    max_files: int | None = None,
 ) -> list[MatchDecision]:
     """List files in source_folder_id, evaluate priority-ordered rules, and route."""
+    if max_files is not None and max_files < 1:
+        raise ValueError("max_files must be >= 1")
+
     files = drive.list_files(source_folder_id)
     LOGGER.info("Found %d file(s) in source folder %s", len(files), source_folder_id)
+    if max_files is not None and len(files) > max_files:
+        LOGGER.info(
+            "Limiting run to first %d of %d file(s) (--max-files)",
+            max_files,
+            len(files),
+        )
+        files = files[:max_files]
 
     decisions: list[MatchDecision] = []
     for file_meta in files:
@@ -742,6 +778,16 @@ def process_files(
                     dest_name,
                     dest_id,
                 )
+        except FatalClassifierError as exc:
+            decision.error = _sanitize_error(exc)
+            LOGGER.error(
+                "FATAL | file='%s' (%s) | %s — aborting remaining files",
+                filename,
+                file_id,
+                decision.error,
+            )
+            decisions.append(decision)
+            break
         except Exception as exc:
             decision.error = _sanitize_error(exc)
             LOGGER.error(
@@ -862,6 +908,21 @@ def post_github_issue_comment(issue_url: str, token: str, body: str) -> str:
         raise RuntimeError(f"GitHub API {exc.code} posting comment: {detail}") from exc
 
 
+def _positive_int(value: str) -> int:
+    """Parse a strictly positive integer CLI argument."""
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"expected a positive integer, got '{value}'"
+        ) from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError(
+            f"expected a positive integer (>= 1), got {parsed}"
+        )
+    return parsed
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Sort files in a Google Drive folder using priority rules and Gemini."
@@ -903,6 +964,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--post-report-on-dry-run",
         action="store_true",
         help="Also post the GitHub summary comment when --dry-run is active.",
+    )
+    parser.add_argument(
+        "--max-files",
+        type=_positive_int,
+        default=None,
+        help="Optional maximum number of files to process in a single run.",
     )
     return parser
 
@@ -949,6 +1016,7 @@ def main(argv: list[str] | None = None) -> int:
         rules=rules,
         tax_year=tax_year,
         dry_run=args.dry_run,
+        max_files=args.max_files,
     )
     ended_at = datetime.now(EASTERN_TZ)
 
