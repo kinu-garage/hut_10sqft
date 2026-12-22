@@ -697,6 +697,49 @@ def _match_first_rule(
     return None, ""
 
 
+def _apply_folder_route(
+    drive: DriveClient,
+    *,
+    decision: MatchDecision,
+    file_meta: dict[str, Any],
+    source_folder_id: str,
+    dest_id: str,
+    dest_name: str,
+    dest_url: str,
+    reason: str,
+    route_tag: str,
+    dry_run: bool,
+) -> None:
+    """Record destination metadata on decision and execute or log the Drive move."""
+    decision.destination_folder_id = dest_id
+    decision.destination_folder_name = dest_name
+    decision.destination_folder_url = dest_url
+    decision.reason = reason
+
+    if dry_run:
+        LOGGER.info(
+            "DRY-RUN MOVE | file='%s' (%s) | %s | dest='%s' (%s)",
+            decision.filename,
+            decision.file_id,
+            route_tag,
+            dest_name,
+            dest_id,
+        )
+        return
+
+    parents = file_meta.get("parents") or [source_folder_id]
+    drive.move_file(decision.file_id, dest_id, parents)
+    decision.moved = True
+    LOGGER.info(
+        "MOVED | file='%s' (%s) | %s | dest='%s' (%s)",
+        decision.filename,
+        decision.file_id,
+        route_tag,
+        dest_name,
+        dest_id,
+    )
+
+
 def process_files(
     *,
     drive: DriveClient,
@@ -706,10 +749,14 @@ def process_files(
     tax_year: str,
     dry_run: bool,
     max_files: int | None = None,
+    unmatched_folder_id: str | None = None,
 ) -> list[MatchDecision]:
     """List files in source_folder_id, evaluate priority-ordered rules, and route."""
     if max_files is not None and max_files < 1:
         raise ValueError("max_files must be >= 1")
+    normalized_unmatched_id = (unmatched_folder_id or "").strip()
+    if normalized_unmatched_id and normalized_unmatched_id == source_folder_id:
+        raise ValueError("unmatched_folder_id must differ from source_folder_id")
 
     files = drive.list_files(source_folder_id)
     LOGGER.info("Found %d file(s) in source folder %s", len(files), source_folder_id)
@@ -741,10 +788,29 @@ def process_files(
             )
 
             if matched_rule is None:
-                LOGGER.info(
-                    "SKIPPED | file='%s' (%s) | no rule matched", filename, file_id
+                if not normalized_unmatched_id:
+                    LOGGER.info(
+                        "SKIPPED | file='%s' (%s) | no rule matched", filename, file_id
+                    )
+                    decision.reason = "no rule matched"
+                    decisions.append(decision)
+                    continue
+
+                unmatched_meta = drive.get_folder_metadata(normalized_unmatched_id)
+                _apply_folder_route(
+                    drive,
+                    decision=decision,
+                    file_meta=file_meta,
+                    source_folder_id=source_folder_id,
+                    dest_id=normalized_unmatched_id,
+                    dest_name=unmatched_meta.get("name", normalized_unmatched_id),
+                    dest_url=drive_link_for_folder(
+                        normalized_unmatched_id, unmatched_meta.get("webViewLink")
+                    ),
+                    reason="no rule matched",
+                    route_tag="unmatched",
+                    dry_run=dry_run,
                 )
-                decision.reason = "no rule matched"
                 decisions.append(decision)
                 continue
 
@@ -752,32 +818,18 @@ def process_files(
                 drive, matched_rule, tax_year=tax_year, dry_run=dry_run
             )
             decision.matched_rule = matched_rule
-            decision.destination_folder_id = dest_id
-            decision.destination_folder_name = dest_name
-            decision.destination_folder_url = dest_url
-            decision.reason = reason
-
-            if dry_run:
-                LOGGER.info(
-                    "DRY-RUN MOVE | file='%s' (%s) | rule=%s | dest='%s' (%s)",
-                    filename,
-                    file_id,
-                    matched_rule.rule_id,
-                    dest_name,
-                    dest_id,
-                )
-            else:
-                parents = file_meta.get("parents") or [source_folder_id]
-                drive.move_file(file_id, dest_id, parents)
-                decision.moved = True
-                LOGGER.info(
-                    "MOVED | file='%s' (%s) | rule=%s | dest='%s' (%s)",
-                    filename,
-                    file_id,
-                    matched_rule.rule_id,
-                    dest_name,
-                    dest_id,
-                )
+            _apply_folder_route(
+                drive,
+                decision=decision,
+                file_meta=file_meta,
+                source_folder_id=source_folder_id,
+                dest_id=dest_id,
+                dest_name=dest_name,
+                dest_url=dest_url,
+                reason=reason,
+                route_tag=f"rule={matched_rule.rule_id}",
+                dry_run=dry_run,
+            )
         except FatalClassifierError as exc:
             decision.error = _sanitize_error(exc)
             LOGGER.error(
@@ -865,7 +917,13 @@ def format_report_markdown(
                 f"[{d.destination_folder_name}]({d.destination_folder_url}))"
             )
         for d in skipped_items:
-            lines.append(f"- [{d.filename}]({d.file_url})  (skipped: unmatched)")
+            if d.destination_folder_id:
+                lines.append(
+                    f"- [{d.filename}]({d.file_url})  (unmatched -> "
+                    f"[{d.destination_folder_name}]({d.destination_folder_url}))"
+                )
+            else:
+                lines.append(f"- [{d.filename}]({d.file_url})  (skipped: unmatched)")
         for d in error_items:
             lines.append(f"- [{d.filename}]({d.file_url})  (error: {d.error})")
 
@@ -971,6 +1029,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional maximum number of files to process in a single run.",
     )
+    parser.add_argument(
+        "--unmatched-folder-id",
+        default=os.environ.get("UNMATCHED_FOLDER_ID", ""),
+        help=(
+            "Optional Google Drive folder ID where successfully screened files "
+            "matching no rule are moved (defaults to UNMATCHED_FOLDER_ID env var)."
+        ),
+    )
     return parser
 
 
@@ -1017,6 +1083,7 @@ def main(argv: list[str] | None = None) -> int:
         tax_year=tax_year,
         dry_run=args.dry_run,
         max_files=args.max_files,
+        unmatched_folder_id=args.unmatched_folder_id.strip() or None,
     )
     ended_at = datetime.now(EASTERN_TZ)
 

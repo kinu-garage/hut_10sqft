@@ -933,6 +933,146 @@ rules:
                 max_files=0,
             )
 
+    def test_unmatched_folder_id_moves_screened_files_and_keeps_errors(self):
+        tz = ZoneInfo("America/New_York")
+        started = datetime(2026, 12, 22, 3, 0, tzinfo=tz)
+        ended = datetime(2026, 12, 22, 3, 1, tzinfo=tz)
+        folders = self._folders()
+        folders["fld_screened"] = {
+            "id": "fld_screened",
+            "name": "_screened",
+            "webViewLink": "https://drive.google.com/drive/folders/fld_screened",
+        }
+
+        class ErrorOnSecondClassifier(FakeClassifier):
+            def classify(
+                self,
+                *,
+                filename: str,
+                text: str,
+                prompt: str,
+                raw_bytes=None,
+                mime_type=None,
+            ):
+                if filename == "errored.txt":
+                    raise gdrive_sorter.ClassificationError("transient failure")
+                return super().classify(
+                    filename=filename,
+                    text=text,
+                    prompt=prompt,
+                    raw_bytes=raw_bytes,
+                    mime_type=mime_type,
+                )
+
+        files = [
+            {
+                "id": "f_match",
+                "name": "parent.txt",
+                "mimeType": "text/plain",
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/f_match/view",
+            },
+            {
+                "id": "f_err",
+                "name": "errored.txt",
+                "mimeType": "text/plain",
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/f_err/view",
+            },
+            {
+                "id": "f_unmatched",
+                "name": "newsletter.txt",
+                "mimeType": "text/plain",
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/f_unmatched/view",
+            },
+        ]
+        contents = {
+            "f_match": b"Informational notice for Recipient Alpha.",
+            "f_err": b"Unreadable failure case.",
+            "f_unmatched": b"Community picnic schedule for August.",
+        }
+
+        # Real run: matched goes to Parent Mail, errored stays in source, unmatched goes to _screened
+        drive_real = FakeDrive(files, folders=folders, contents=contents)
+        decisions_real = gdrive_sorter.process_files(
+            drive=drive_real,
+            classifier=ErrorOnSecondClassifier(),
+            source_folder_id="fld_src",
+            rules=make_test_rules(),
+            tax_year="2026",
+            dry_run=False,
+            unmatched_folder_id="fld_screened",
+        )
+        by_id = {d.file_id: d for d in decisions_real}
+        self.assertEqual(
+            drive_real.moves,
+            [
+                ("f_match", "fld_parents", ["fld_src"]),
+                ("f_unmatched", "fld_screened", ["fld_src"]),
+            ],
+        )
+        self.assertTrue(by_id["f_unmatched"].moved)
+        self.assertIsNone(by_id["f_unmatched"].matched_rule)
+        self.assertEqual(by_id["f_unmatched"].destination_folder_id, "fld_screened")
+        self.assertFalse(by_id["f_err"].moved)
+        self.assertEqual(by_id["f_err"].destination_folder_id, "")
+        self.assertTrue(by_id["f_err"].error.startswith("ClassificationError:"))
+
+        report_real = gdrive_sorter.format_report_markdown(
+            decisions_real, started_at=started, ended_at=ended, dry_run=False
+        )
+        self.assertIn(
+            "(unmatched -> [_screened](https://drive.google.com/drive/folders/fld_screened))",
+            report_real,
+        )
+
+        # Dry run: no Drive writes, report still previews _screened destination
+        drive_dry = FakeDrive(files[:3], folders=folders, contents=contents)
+        decisions_dry = gdrive_sorter.process_files(
+            drive=drive_dry,
+            classifier=ErrorOnSecondClassifier(),
+            source_folder_id="fld_src",
+            rules=make_test_rules(),
+            tax_year="2026",
+            dry_run=True,
+            unmatched_folder_id="fld_screened",
+        )
+        self.assertEqual(drive_dry.moves, [])
+        dry_unmatched = next(d for d in decisions_dry if d.file_id == "f_unmatched")
+        self.assertFalse(dry_unmatched.moved)
+        self.assertEqual(dry_unmatched.destination_folder_id, "fld_screened")
+
+        # Same source and unmatched folder ID is rejected
+        with self.assertRaises(ValueError):
+            gdrive_sorter.process_files(
+                drive=drive_dry,
+                classifier=FakeClassifier(),
+                source_folder_id="fld_src",
+                rules=make_test_rules(),
+                tax_year="2026",
+                dry_run=True,
+                unmatched_folder_id="fld_src",
+            )
+
+    def test_cli_unmatched_folder_id_arg_and_env_default(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("UNMATCHED_FOLDER_ID", None)
+            parser = gdrive_sorter.build_arg_parser()
+            self.assertEqual(parser.parse_args(["--config", "c.yaml"]).unmatched_folder_id, "")
+            self.assertEqual(
+                parser.parse_args(
+                    ["--config", "c.yaml", "--unmatched-folder-id", "fld_scr"]
+                ).unmatched_folder_id,
+                "fld_scr",
+            )
+        with patch.dict(os.environ, {"UNMATCHED_FOLDER_ID": "fld_env_scr"}, clear=False):
+            parser_env = gdrive_sorter.build_arg_parser()
+            self.assertEqual(
+                parser_env.parse_args(["--config", "c.yaml"]).unmatched_folder_id,
+                "fld_env_scr",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
