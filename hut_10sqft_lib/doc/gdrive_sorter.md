@@ -85,7 +85,8 @@ or on a schedule (for example, via a nightly GitHub Actions workflow).
      or `REPORT_GITHUB_TOKEN` (generated at
      [GitHub Personal Access Tokens](https://github.com/settings/tokens)).
    - Useful optional flags: `--dry-run`, `--post-report-on-dry-run`,
-     `--max-files <N>`, `--tax-year <YYYY>`, `--gemini-models` (see available
+     `--max-files <N>`, `--tax-year <YYYY>`, `--gemini-models`,
+     `--gemini-timeout`, and `--gemini-request-interval` (see available
      model IDs in [Gemini API Models](https://ai.google.dev/gemini-api/docs/models)
      and quotas in
      [Google AI Studio Rate Limits](https://aistudio.google.com/rate-limit)).
@@ -113,10 +114,12 @@ folder-tobe-scanned (SOURCE_FOLDER_ID)
 ```
 
 - `folder-tobe-scanned` (`SOURCE_FOLDER_ID`) is the only folder scanned for
-  incoming files; `GoogleDriveAdapter.list_files()` ignores subfolders inside
-  it, so destination/unmatched folders such as `_screened` or `action-required`
-  can safely live either inside `folder-tobe-scanned` (inheriting Service
-  Account permissions) or elsewhere in Google Drive.
+  incoming files; `GoogleDriveAdapter.list_files()` and `process_files()` ignore
+  both subfolders and Google Drive shortcuts
+  (`application/vnd.google-apps.shortcut`) inside it, so destination/unmatched
+  folders such as `_screened` or `action-required`—as well as convenience
+  shortcuts—can safely live inside `folder-tobe-scanned` without being scanned
+  or moved.
 - **Matched files** are moved immediately into the winning rule's
   `target_folder_id` (or its `<YYYY>` subfolder when `subfolder_mode:
   current_year` is set), such as `action-required/`.
@@ -174,7 +177,8 @@ folder-tobe-scanned (SOURCE_FOLDER_ID)
 ### Google Drive API Calls
 
 - **Folder scan:** Paginated `files.list` (`pageSize=100`), excluding folders
-  (`mimeType != 'application/vnd.google-apps.folder'`).
+  (`mimeType != 'application/vnd.google-apps.folder'`) and Drive shortcuts
+  (`mimeType != 'application/vnd.google-apps.shortcut'`).
 - **Per file:** 1 content download (`get_media`) or Workspace export
   (`text/plain` / `text/csv`), plus 1 `files.update` call when moving a file
   (`--dry-run` skips all writes and folder creation).
@@ -244,9 +248,18 @@ model** on your Google Cloud / AI Studio project rather than per API key.
     aborts early (`FatalClassifierError`), keeping previously routed files
     relocated and leaving errored or unreached files in `SOURCE_FOLDER_ID`
     for the next run.
-- **`HTTP 503` (transient server overload):** Treated as a per-file
-  `ClassificationError`; that file stays in `SOURCE_FOLDER_ID` for retry on the
-  next run while remaining files continue processing.
+- **`HTTP 503` (transient server overload):** Retried up to 2 times per model
+  with exponential backoff (`2s`, `4s`). If `HTTP 503` persists on the active
+  model, `GeminiAdapter` switches sticky to the next model in `GEMINI_MODELS`
+  (same chain as `429`/`404`). If all configured models remain unavailable, it
+  raises a non-fatal per-file `ClassificationError`; that file stays in
+  `SOURCE_FOLDER_ID` for retry on the next run while remaining files continue
+  processing.
+- **Request timeout & pacing:** Each Gemini HTTP request enforces a default
+  **90s** timeout (`--gemini-timeout` / `GEMINI_TIMEOUT_SEC`) to avoid
+  multi-minute stalls or dropped connections (`RemoteProtocolError`). Consecutive
+  requests are spaced by **1.0s** by default (`--gemini-request-interval` /
+  `GEMINI_REQUEST_INTERVAL_SEC`; pass `0` to disable) to dampen RPM bursts.
 
 ### Google Drive API Quotas
 
@@ -272,10 +285,11 @@ model** on your Google Cloud / AI Studio project rather than per API key.
   runs to keep execution within Free Tier RPD quotas or test rule changes
   quickly without scanning the entire folder.
 - **Unsupported MIME types & Drive shortcuts (`application/vnd.google-apps.shortcut`):**
-  Files with unsupported MIME types whose content is not examined by
-  `extract_file_content()` are skipped in place (never moved to
+  Both `GoogleDriveAdapter.list_files()` and `process_files()` automatically
+  ignore folders and Google Drive shortcuts
+  (`application/vnd.google-apps.shortcut`), so shortcuts inside
+  `SOURCE_FOLDER_ID` are never evaluated, never consume `--max-files` slots,
+  and never move. Other files with unsupported MIME types whose content is not
+  examined by `extract_file_content()` are skipped in place (never moved to
   `UNMATCHED_FOLDER_ID`) and reported as `skipped: unsupported MIME type ...`
-  when no rule matches. `GoogleDriveAdapter.list_files()` excludes folders,
-  but does **not** exclude Google Drive shortcuts (`application/vnd.google-apps.shortcut`);
-  avoid placing Drive shortcuts inside `SOURCE_FOLDER_ID`, as shortcuts whose
-  filenames happen to match a rule could still be routed.
+  when no rule matches.

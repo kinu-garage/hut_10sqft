@@ -729,8 +729,13 @@ rules:
                     raise exc_to_raise
 
             class FakeClient:
-                def __init__(self, api_key: str) -> None:
+                def __init__(self, api_key: str, http_options=None) -> None:
+                    self.http_options = http_options
                     self.models = FakeModels()
+
+            class FakeHttpOptions:
+                def __init__(self, *, timeout=None) -> None:
+                    self.timeout = timeout
 
             class FakeGenerateContentConfig:
                 def __init__(self, **kwargs) -> None:
@@ -743,6 +748,7 @@ rules:
 
             fake_types = types.SimpleNamespace(
                 GenerateContentConfig=FakeGenerateContentConfig,
+                HttpOptions=FakeHttpOptions,
                 Part=FakePart,
             )
             fake_genai = types.SimpleNamespace(Client=FakeClient, types=fake_types)
@@ -756,7 +762,12 @@ rules:
         for fatal_code in (401, 403, 404, 429):
             err = FakeApiError(fatal_code, f"SECRET_API_DETAIL code {fatal_code}")
             with patch.dict(sys.modules, make_fake_genai(err)):
-                adapter = gdrive_sorter.GeminiAdapter("k", models=["gemini-3.8-flash"])
+                adapter = gdrive_sorter.GeminiAdapter(
+                    "k",
+                    models=["gemini-3.8-flash"],
+                    retry_backoff_seconds=0.0,
+                    request_interval_seconds=0.0,
+                )
                 with self.assertRaises(gdrive_sorter.FatalClassifierError) as ctx_cls:
                     adapter.classify(
                         filename="doc.txt",
@@ -777,7 +788,12 @@ rules:
 
         transient_err = FakeApiError(503, "SECRET_API_DETAIL service unavailable")
         with patch.dict(sys.modules, make_fake_genai(transient_err)):
-            adapter = gdrive_sorter.GeminiAdapter("k", models=["gemini-3.8-flash"])
+            adapter = gdrive_sorter.GeminiAdapter(
+                "k",
+                models=["gemini-3.8-flash"],
+                retry_backoff_seconds=0.0,
+                request_interval_seconds=0.0,
+            )
             with self.assertRaises(gdrive_sorter.ClassificationError) as ctx_trans_cls:
                 adapter.classify(filename="doc.txt", text="hello", prompt="Classify")
             self.assertNotIsInstance(
@@ -814,8 +830,13 @@ rules:
                     return types.SimpleNamespace(text=outcome)
 
             class FakeClient:
-                def __init__(self, api_key: str) -> None:
+                def __init__(self, api_key: str, http_options=None) -> None:
+                    self.http_options = http_options
                     self.models = FakeModels()
+
+            class FakeHttpOptions:
+                def __init__(self, *, timeout=None) -> None:
+                    self.timeout = timeout
 
             class FakeGenerateContentConfig:
                 def __init__(self, **kwargs) -> None:
@@ -828,6 +849,7 @@ rules:
 
             fake_types = types.SimpleNamespace(
                 GenerateContentConfig=FakeGenerateContentConfig,
+                HttpOptions=FakeHttpOptions,
                 Part=FakePart,
             )
             fake_genai = types.SimpleNamespace(Client=FakeClient, types=fake_types)
@@ -852,6 +874,8 @@ rules:
             adapter = gdrive_sorter.GeminiAdapter(
                 "k",
                 models="gemini-3.8-flash, gemini-3.6-flash, gemini-3.5-flash-lite",
+                retry_backoff_seconds=0.0,
+                request_interval_seconds=0.0,
             )
             matched, reason = adapter.classify(
                 filename="a.txt", text="hello", prompt="Classify"
@@ -886,6 +910,8 @@ rules:
             adapter = gdrive_sorter.GeminiAdapter(
                 "k",
                 models=["gemini-3.8-flash", "gemini-3.6-flash"],
+                retry_backoff_seconds=0.0,
+                request_interval_seconds=0.0,
             )
             text = adapter.extract_text_from_bytes(b"img", "image/png", "scan.png")
             self.assertEqual(text, "extracted ocr text")
@@ -901,6 +927,8 @@ rules:
                 adapter = gdrive_sorter.GeminiAdapter(
                     "k",
                     models=["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
+                    retry_backoff_seconds=0.0,
+                    request_interval_seconds=0.0,
                 )
                 with self.assertRaises(gdrive_sorter.FatalClassifierError):
                     adapter.classify(filename="a.txt", text="hi", prompt="Classify")
@@ -914,6 +942,8 @@ rules:
             adapter = gdrive_sorter.GeminiAdapter(
                 "k",
                 models=["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
+                retry_backoff_seconds=0.0,
+                request_interval_seconds=0.0,
             )
             with self.assertRaises(gdrive_sorter.FatalClassifierError) as ctx_all:
                 adapter.classify(filename="a.txt", text="hi", prompt="Classify")
@@ -937,6 +967,8 @@ rules:
             adapter = gdrive_sorter.GeminiAdapter(
                 "k",
                 models=["gemini-3.6-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
+                retry_backoff_seconds=0.0,
+                request_interval_seconds=0.0,
             )
             matched, _ = adapter.classify(filename="a.txt", text="hi", prompt="Classify")
             self.assertFalse(matched)
@@ -1269,11 +1301,11 @@ rules:
                 "webViewLink": "https://drive.google.com/file/d/f_bin/view",
             },
             {
-                "id": "f_shortcut",
-                "name": "SharedLink",
-                "mimeType": "application/vnd.google-apps.shortcut",
+                "id": "f_zip",
+                "name": "archive.zip",
+                "mimeType": "application/zip",
                 "parents": ["fld_src"],
-                "webViewLink": "https://drive.google.com/file/d/f_shortcut/view",
+                "webViewLink": "https://drive.google.com/file/d/f_zip/view",
             },
             {
                 "id": "f_txt",
@@ -1301,7 +1333,7 @@ rules:
         by_id = {d.file_id: d for d in decisions}
         for unsupported_id, expected_mime in (
             ("f_bin", "application/octet-stream"),
-            ("f_shortcut", "application/vnd.google-apps.shortcut"),
+            ("f_zip", "application/zip"),
         ):
             dec = by_id[unsupported_id]
             self.assertFalse(dec.moved)
@@ -1318,8 +1350,7 @@ rules:
             report,
         )
         self.assertIn(
-            "(skipped: unsupported MIME type 'application/vnd.google-apps.shortcut' "
-            "(content not examined))",
+            "(skipped: unsupported MIME type 'application/zip' (content not examined))",
             report,
         )
         self.assertIn(
@@ -1351,6 +1382,315 @@ rules:
                 ret = gdrive_sorter.main(["--config", "unused.yaml"])
             self.assertEqual(ret, 2)
             mock_warn.assert_not_called()
+
+    def test_google_drive_adapter_list_files_excludes_folders_and_shortcuts(self):
+        captured_queries: list[str] = []
+
+        class FakeRequest:
+            def execute(self):
+                return {"files": []}
+
+        class FakeFilesResource:
+            def list(self, *, q: str, **kwargs):
+                captured_queries.append(q)
+                return FakeRequest()
+
+        class FakeService:
+            def files(self):
+                return FakeFilesResource()
+
+        adapter = gdrive_sorter.GoogleDriveAdapter(FakeService())
+        self.assertEqual(adapter.list_files("fld_src"), [])
+        self.assertEqual(len(captured_queries), 1)
+        query = captured_queries[0]
+        self.assertIn(f"mimeType != '{gdrive_sorter.FOLDER_MIME}'", query)
+        self.assertIn(f"mimeType != '{gdrive_sorter.SHORTCUT_MIME}'", query)
+
+    def test_process_files_ignores_shortcuts_even_with_unmatched_folder_and_max_files(self):
+        folders = self._folders()
+        folders["fld_screened"] = {
+            "id": "fld_screened",
+            "name": "_screened",
+            "webViewLink": "https://drive.google.com/drive/folders/fld_screened",
+        }
+        files = [
+            {
+                "id": "f_shortcut",
+                "name": "Bills",
+                "mimeType": gdrive_sorter.SHORTCUT_MIME,
+                "parents": ["fld_src"],
+            },
+            {
+                "id": "f_folder",
+                "name": "Subfolder",
+                "mimeType": gdrive_sorter.FOLDER_MIME,
+                "parents": ["fld_src"],
+            },
+            {
+                "id": "f_doc1",
+                "name": "newsletter.txt",
+                "mimeType": "text/plain",
+                "parents": ["fld_src"],
+            },
+            {
+                "id": "f_doc2",
+                "name": "second.txt",
+                "mimeType": "text/plain",
+                "parents": ["fld_src"],
+            },
+        ]
+        contents = {
+            "f_doc1": b"Community picnic schedule for August.",
+            "f_doc2": b"Another routine update.",
+        }
+        drive = FakeDrive(files, folders=folders, contents=contents)
+        classifier = FakeClassifier()
+        decisions = gdrive_sorter.process_files(
+            drive=drive,
+            classifier=classifier,
+            source_folder_id="fld_src",
+            rules=make_test_rules(),
+            tax_year="2026",
+            dry_run=False,
+            max_files=1,
+            unmatched_folder_id="fld_screened",
+        )
+        self.assertEqual([d.file_id for d in decisions], ["f_doc1"])
+        self.assertEqual(drive.moves, [("f_doc1", "fld_screened", ["fld_src"])])
+        classified_names = [name for name, _ in classifier.classify_calls]
+        self.assertEqual(classified_names, ["newsletter.txt", "newsletter.txt"])
+
+    def test_gemini_adapter_http_timeout_configured_in_milliseconds(self):
+        captured_kwargs: list[dict] = []
+
+        class FakeClient:
+            def __init__(self, **kwargs) -> None:
+                captured_kwargs.append(kwargs)
+                self.models = types.SimpleNamespace(generate_content=lambda **_: None)
+
+        class FakeHttpOptions:
+            def __init__(self, *, timeout=None) -> None:
+                self.timeout = timeout
+
+        fake_types = types.SimpleNamespace(HttpOptions=FakeHttpOptions)
+        fake_genai = types.SimpleNamespace(Client=FakeClient, types=fake_types)
+        fake_google = types.SimpleNamespace(genai=fake_genai)
+        mods = {
+            "google": fake_google,
+            "google.genai": fake_genai,
+            "google.genai.types": fake_types,
+        }
+
+        with patch.dict(sys.modules, mods):
+            gdrive_sorter.GeminiAdapter("k")
+            self.assertEqual(captured_kwargs[-1]["http_options"].timeout, 90000)
+
+            gdrive_sorter.GeminiAdapter("k", timeout_seconds=30.5)
+            self.assertEqual(captured_kwargs[-1]["http_options"].timeout, 30500)
+
+            gdrive_sorter.GeminiAdapter("k", timeout_seconds=None)
+            self.assertNotIn("http_options", captured_kwargs[-1])
+
+            for bad_timeout in (0, -5.0):
+                with self.assertRaises(ValueError):
+                    gdrive_sorter.GeminiAdapter("k", timeout_seconds=bad_timeout)
+
+    def test_gemini_adapter_503_retry_backoff_and_fallback(self):
+        class FakeApiError(Exception):
+            def __init__(self, code: int, message: str) -> None:
+                super().__init__(message)
+                self.code = code
+
+        def make_fake_genai(behavior):
+            called_models: list[str] = []
+
+            class FakeModels:
+                def generate_content(self, *, model: str, **kwargs):
+                    called_models.append(model)
+                    outcome = behavior(model, len(called_models))
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                    return types.SimpleNamespace(text=outcome)
+
+            class FakeClient:
+                def __init__(self, api_key: str, http_options=None) -> None:
+                    self.models = FakeModels()
+
+            class FakeHttpOptions:
+                def __init__(self, *, timeout=None) -> None:
+                    self.timeout = timeout
+
+            class FakeGenerateContentConfig:
+                def __init__(self, **kwargs) -> None:
+                    pass
+
+            fake_types = types.SimpleNamespace(
+                GenerateContentConfig=FakeGenerateContentConfig,
+                HttpOptions=FakeHttpOptions,
+            )
+            fake_genai = types.SimpleNamespace(Client=FakeClient, types=fake_types)
+            fake_google = types.SimpleNamespace(genai=fake_genai)
+            return {
+                "google": fake_google,
+                "google.genai": fake_genai,
+                "google.genai.types": fake_types,
+            }, called_models
+
+        # 1. Recovery on retry: two 503s then 200, stays on primary model
+        sleeps_recover: list[float] = []
+        mods_rec, calls_rec = make_fake_genai(
+            lambda m, n: FakeApiError(503, "overload")
+            if n <= 2
+            else '{"match": true, "reason": "recovered"}'
+        )
+        with patch.dict(sys.modules, mods_rec):
+            adapter = gdrive_sorter.GeminiAdapter(
+                "k",
+                models=["gemini-3.8-flash", "gemini-3.6-flash"],
+                max_transient_retries=2,
+                retry_backoff_seconds=2.0,
+                request_interval_seconds=0.0,
+                sleep_fn=sleeps_recover.append,
+            )
+            matched, reason = adapter.classify(
+                filename="a.txt", text="hi", prompt="Classify"
+            )
+            self.assertTrue(matched)
+            self.assertEqual(reason, "recovered")
+            self.assertEqual(adapter.active_model, "gemini-3.8-flash")
+            self.assertEqual(sleeps_recover, [2.0, 4.0])
+            self.assertEqual(calls_rec, ["gemini-3.8-flash"] * 3)
+
+        # 2. Fallback after retries exhausted: sticky switch to gemini-3.6-flash
+        sleeps_fb: list[float] = []
+        mods_fb, calls_fb = make_fake_genai(
+            lambda m, n: FakeApiError(503, "SECRET_503")
+            if m == "gemini-3.8-flash"
+            else '{"match": false, "reason": "ok"}'
+        )
+        with patch.dict(sys.modules, mods_fb):
+            adapter = gdrive_sorter.GeminiAdapter(
+                "k",
+                models=["gemini-3.8-flash", "gemini-3.6-flash"],
+                max_transient_retries=2,
+                retry_backoff_seconds=2.0,
+                request_interval_seconds=0.0,
+                sleep_fn=sleeps_fb.append,
+            )
+            matched, _ = adapter.classify(filename="a.txt", text="hi", prompt="Classify")
+            self.assertFalse(matched)
+            self.assertEqual(adapter.active_model, "gemini-3.6-flash")
+            self.assertEqual(sleeps_fb, [2.0, 4.0])
+            self.assertEqual(
+                calls_fb,
+                [
+                    "gemini-3.8-flash",
+                    "gemini-3.8-flash",
+                    "gemini-3.8-flash",
+                    "gemini-3.6-flash",
+                ],
+            )
+            # Next request goes straight to sticky fallback model
+            adapter.classify(filename="b.txt", text="hi", prompt="Classify")
+            self.assertEqual(calls_fb[-1], "gemini-3.6-flash")
+
+        # 3. All models return 503: exhausts retries per model, raises sanitized ClassificationError
+        sleeps_all: list[float] = []
+        mods_all, calls_all = make_fake_genai(
+            lambda m, n: FakeApiError(503, f"SECRET_503_{m}")
+        )
+        with patch.dict(sys.modules, mods_all):
+            adapter = gdrive_sorter.GeminiAdapter(
+                "k",
+                models=["gemini-3.8-flash", "gemini-3.6-flash"],
+                max_transient_retries=2,
+                retry_backoff_seconds=1.0,
+                request_interval_seconds=0.0,
+                sleep_fn=sleeps_all.append,
+            )
+            with self.assertRaises(gdrive_sorter.ClassificationError) as ctx:
+                adapter.classify(filename="a.txt", text="hi", prompt="Classify")
+            self.assertNotIsInstance(ctx.exception, gdrive_sorter.FatalClassifierError)
+            self.assertIn("HTTP 503", str(ctx.exception))
+            self.assertIn("gemini-3.6-flash", str(ctx.exception))
+            self.assertNotIn("SECRET_503", str(ctx.exception))
+            self.assertEqual(
+                calls_all,
+                ["gemini-3.8-flash"] * 3 + ["gemini-3.6-flash"] * 3,
+            )
+            self.assertEqual(sleeps_all, [1.0, 2.0, 1.0, 2.0])
+
+    def test_gemini_adapter_request_pacing_and_cli_timeout_interval_args(self):
+        class FakeModels:
+            def generate_content(self, **kwargs):
+                return types.SimpleNamespace(text='{"match": false, "reason": "ok"}')
+
+        class FakeClient:
+            def __init__(self, api_key: str, http_options=None) -> None:
+                self.models = FakeModels()
+
+        class FakeHttpOptions:
+            def __init__(self, *, timeout=None) -> None:
+                self.timeout = timeout
+
+        class FakeGenerateContentConfig:
+            def __init__(self, **kwargs) -> None:
+                pass
+
+        fake_types = types.SimpleNamespace(
+            GenerateContentConfig=FakeGenerateContentConfig,
+            HttpOptions=FakeHttpOptions,
+        )
+        fake_genai = types.SimpleNamespace(Client=FakeClient, types=fake_types)
+        fake_google = types.SimpleNamespace(genai=fake_genai)
+        mods = {
+            "google": fake_google,
+            "google.genai": fake_genai,
+            "google.genai.types": fake_types,
+        }
+
+        sleeps: list[float] = []
+        clock_values = iter([10.0, 10.2, 11.0])
+        with (
+            patch.dict(sys.modules, mods),
+            patch.object(gdrive_sorter.time, "monotonic", side_effect=lambda: next(clock_values)),
+        ):
+            adapter = gdrive_sorter.GeminiAdapter(
+                "k",
+                request_interval_seconds=1.0,
+                sleep_fn=sleeps.append,
+            )
+            adapter.classify(filename="a.txt", text="hi", prompt="Classify")
+            adapter.classify(filename="b.txt", text="hi", prompt="Classify")
+        self.assertEqual(len(sleeps), 1)
+        self.assertAlmostEqual(sleeps[0], 0.8, places=6)
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GEMINI_TIMEOUT_SEC", None)
+            os.environ.pop("GEMINI_REQUEST_INTERVAL_SEC", None)
+            parser = gdrive_sorter.build_arg_parser()
+            parsed = parser.parse_args(["--config", "c.yaml"])
+            self.assertEqual(parsed.gemini_timeout, 90.0)
+            self.assertEqual(parsed.gemini_request_interval, 1.0)
+
+        with patch.dict(
+            os.environ,
+            {"GEMINI_TIMEOUT_SEC": "45", "GEMINI_REQUEST_INTERVAL_SEC": "0"},
+            clear=False,
+        ):
+            parser_env = gdrive_sorter.build_arg_parser()
+            parsed_env = parser_env.parse_args(["--config", "c.yaml"])
+            self.assertEqual(parsed_env.gemini_timeout, 45.0)
+            self.assertEqual(parsed_env.gemini_request_interval, 0.0)
+
+        for flag, bad_val in (
+            ("--gemini-timeout", "0"),
+            ("--gemini-timeout", "-1"),
+            ("--gemini-request-interval", "-0.5"),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                parser.parse_args(["--config", "c.yaml", flag, bad_val])
+            self.assertEqual(ctx.exception.code, 2)
 
 
 if __name__ == "__main__":

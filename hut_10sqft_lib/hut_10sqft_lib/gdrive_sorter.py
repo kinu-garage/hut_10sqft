@@ -26,7 +26,8 @@ import logging
 import os
 import re
 import sys
-from typing import Any, Iterator, Protocol, Sequence
+import time
+from typing import Any, Callable, Iterator, NoReturn, Protocol, Sequence
 import urllib.error
 import urllib.request
 import warnings
@@ -36,6 +37,8 @@ import yaml
 
 EASTERN_TZ = ZoneInfo("America/New_York")
 FOLDER_MIME = "application/vnd.google-apps.folder"
+SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
+IGNORED_MIMES = frozenset({FOLDER_MIME, SHORTCUT_MIME})
 GDOC_MIME = "application/vnd.google-apps.document"
 GSHEET_MIME = "application/vnd.google-apps.spreadsheet"
 PDF_MIME = "application/pdf"
@@ -48,8 +51,13 @@ DEFAULT_GEMINI_MODELS: tuple[str, ...] = (
     "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
 )
+DEFAULT_GEMINI_TIMEOUT_SEC = 90.0
+DEFAULT_GEMINI_TRANSIENT_RETRIES = 2
+DEFAULT_GEMINI_RETRY_BACKOFF_SEC = 2.0
+DEFAULT_GEMINI_REQUEST_INTERVAL_SEC = 1.0
 FATAL_AUTH_STATUS_CODES = frozenset({401, 403})
 FALLBACK_STATUS_CODES = frozenset({404, 429})
+TRANSIENT_STATUS_CODES = frozenset({503})
 FATAL_API_STATUS_CODES = frozenset({401, 403, 404})
 
 LOGGER = logging.getLogger("drive_sorter")
@@ -171,7 +179,8 @@ class GoogleDriveAdapter:
         page_token: str | None = None
         query = (
             f"'{folder_id}' in parents and trashed = false "
-            f"and mimeType != '{FOLDER_MIME}'"
+            f"and mimeType != '{FOLDER_MIME}' "
+            f"and mimeType != '{SHORTCUT_MIME}'"
         )
         while True:
             resp = (
@@ -314,6 +323,12 @@ class GeminiAdapter:
         self,
         api_key: str,
         models: Sequence[str] | str = DEFAULT_GEMINI_MODELS,
+        *,
+        timeout_seconds: float | None = DEFAULT_GEMINI_TIMEOUT_SEC,
+        max_transient_retries: int = DEFAULT_GEMINI_TRANSIENT_RETRIES,
+        retry_backoff_seconds: float = DEFAULT_GEMINI_RETRY_BACKOFF_SEC,
+        request_interval_seconds: float = DEFAULT_GEMINI_REQUEST_INTERVAL_SEC,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         from google import genai
 
@@ -327,60 +342,134 @@ class GeminiAdapter:
                     candidates.append(cleaned)
         if not candidates:
             raise ValueError("At least one non-empty Gemini model must be specified")
+        if timeout_seconds is not None and timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be > 0 or None")
+        if max_transient_retries < 0:
+            raise ValueError("max_transient_retries must be >= 0")
+        if retry_backoff_seconds < 0:
+            raise ValueError("retry_backoff_seconds must be >= 0")
+        if request_interval_seconds < 0:
+            raise ValueError("request_interval_seconds must be >= 0")
 
-        self._client = genai.Client(api_key=api_key)
+        client_kwargs: dict[str, Any] = {"api_key": api_key}
+        if timeout_seconds is not None:
+            from google.genai import types
+
+            client_kwargs["http_options"] = types.HttpOptions(
+                timeout=int(round(timeout_seconds * 1000))
+            )
+        self._client = genai.Client(**client_kwargs)
         self._models = candidates
         self._model_index = 0
         self._model = self._models[0]
+        self._max_transient_retries = max_transient_retries
+        self._retry_backoff_seconds = retry_backoff_seconds
+        self._request_interval_seconds = request_interval_seconds
+        self._sleep = sleep_fn
+        self._last_request_monotonic: float | None = None
 
     @property
     def active_model(self) -> str:
         """Return the model currently active for Gemini API requests."""
         return self._model
 
+    def _pace_request(self) -> None:
+        if (
+            self._request_interval_seconds > 0
+            and self._last_request_monotonic is not None
+        ):
+            elapsed = time.monotonic() - self._last_request_monotonic
+            remaining = self._request_interval_seconds - elapsed
+            if remaining > 0:
+                self._sleep(remaining)
+        self._last_request_monotonic = time.monotonic()
+
+    def _try_switch_fallback(self, current_model: str, code: int) -> bool:
+        if self._model_index + 1 >= len(self._models):
+            return False
+        self._model_index += 1
+        self._model = self._models[self._model_index]
+        LOGGER.warning(
+            "Gemini model '%s' returned HTTP %d; switching to fallback model '%s'",
+            current_model,
+            code,
+            self._model,
+        )
+        return True
+
+    def _raise_exhausted_fallback_error(
+        self, current_model: str, code: int
+    ) -> NoReturn:
+        if code == 429:
+            exhausted = ", ".join(self._models)
+            raise FatalClassifierError(
+                "Gemini API returned HTTP 429; all configured models "
+                f"exhausted ({exhausted})"
+            ) from None
+        raise FatalClassifierError(
+            f"Gemini API returned HTTP {code} for model '{current_model}' "
+            "(verify GEMINI_API_KEY and GEMINI_MODELS)"
+        ) from None
+
+    def _handle_api_error(
+        self,
+        exc: Exception,
+        current_model: str,
+        transient_attempt: int,
+    ) -> int:
+        """Handle an exception from generate_content; return next transient_attempt or raise."""
+        code = _extract_http_status_code(exc)
+        if code in FATAL_AUTH_STATUS_CODES:
+            raise FatalClassifierError(
+                f"Gemini API returned HTTP {code} for model '{current_model}' "
+                "(verify GEMINI_API_KEY)"
+            ) from None
+        if code in FALLBACK_STATUS_CODES:
+            if self._try_switch_fallback(current_model, code):
+                return 0
+            self._raise_exhausted_fallback_error(current_model, code)
+        if code in TRANSIENT_STATUS_CODES:
+            if transient_attempt < self._max_transient_retries:
+                delay = self._retry_backoff_seconds * (2**transient_attempt)
+                next_attempt = transient_attempt + 1
+                LOGGER.warning(
+                    "Gemini model '%s' returned HTTP %d (attempt %d/%d); "
+                    "retrying in %.1fs",
+                    current_model,
+                    code,
+                    next_attempt,
+                    self._max_transient_retries,
+                    delay,
+                )
+                if delay > 0:
+                    self._sleep(delay)
+                return next_attempt
+            if self._try_switch_fallback(current_model, code):
+                return 0
+            raise ClassificationError(
+                f"Gemini API returned HTTP {code} for model '{current_model}'"
+            ) from None
+        if code is not None:
+            raise ClassificationError(
+                f"Gemini API returned HTTP {code} for model '{current_model}'"
+            ) from None
+        raise exc
+
     def _generate_content(self, **kwargs: Any) -> Any:
+        transient_attempt = 0
         while True:
             current_model = self._models[self._model_index]
             self._model = current_model
             try:
+                self._pace_request()
                 return self._client.models.generate_content(
                     model=current_model,
                     **kwargs,
                 )
             except Exception as exc:
-                code = _extract_http_status_code(exc)
-                if code in FATAL_AUTH_STATUS_CODES:
-                    raise FatalClassifierError(
-                        f"Gemini API returned HTTP {code} for model '{current_model}' "
-                        "(verify GEMINI_API_KEY)"
-                    ) from None
-                if code in FALLBACK_STATUS_CODES:
-                    if self._model_index + 1 < len(self._models):
-                        self._model_index += 1
-                        self._model = self._models[self._model_index]
-                        LOGGER.warning(
-                            "Gemini model '%s' returned HTTP %d; switching to "
-                            "fallback model '%s'",
-                            current_model,
-                            code,
-                            self._model,
-                        )
-                        continue
-                    if code == 429:
-                        exhausted = ", ".join(self._models)
-                        raise FatalClassifierError(
-                            "Gemini API returned HTTP 429; all configured models "
-                            f"exhausted ({exhausted})"
-                        ) from None
-                    raise FatalClassifierError(
-                        f"Gemini API returned HTTP {code} for model '{current_model}' "
-                        "(verify GEMINI_API_KEY and GEMINI_MODELS)"
-                    ) from None
-                if code is not None:
-                    raise ClassificationError(
-                        f"Gemini API returned HTTP {code} for model '{current_model}'"
-                    ) from None
-                raise
+                transient_attempt = self._handle_api_error(
+                    exc, current_model, transient_attempt
+                )
 
     def extract_text_from_bytes(
         self, data: bytes, mime_type: str, filename: str
@@ -832,6 +921,15 @@ def process_files(
         raise ValueError("unmatched_folder_id must differ from source_folder_id")
 
     files = drive.list_files(source_folder_id)
+    filtered_files = [f for f in files if f.get("mimeType") not in IGNORED_MIMES]
+    ignored_count = len(files) - len(filtered_files)
+    if ignored_count:
+        LOGGER.info(
+            "Ignoring %d folder/shortcut item(s) in source folder %s",
+            ignored_count,
+            source_folder_id,
+        )
+    files = filtered_files
     LOGGER.info("Found %d file(s) in source folder %s", len(files), source_folder_id)
     if max_files is not None and len(files) > max_files:
         LOGGER.info(
@@ -1071,6 +1169,36 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+def _positive_float(value: str) -> float:
+    """Parse a strictly positive float CLI argument."""
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"expected a positive number, got '{value}'"
+        ) from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError(
+            f"expected a positive number (> 0), got {parsed}"
+        )
+    return parsed
+
+
+def _non_negative_float(value: str) -> float:
+    """Parse a non-negative float CLI argument."""
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"expected a non-negative number, got '{value}'"
+        ) from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(
+            f"expected a non-negative number (>= 0), got {parsed}"
+        )
+    return parsed
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Sort files in a Google Drive folder using priority rules and Gemini."
@@ -1099,8 +1227,39 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=os.environ.get("GEMINI_MODELS", default_models_csv),
         help=(
             "Ordered comma-separated Gemini model IDs (1st is primary; subsequent "
-            "entries are fallbacks on HTTP 429/404; defaults to GEMINI_MODELS env "
-            f"var or '{default_models_csv}')."
+            "entries are fallbacks on HTTP 429/404 or persistent 503; defaults to "
+            f"GEMINI_MODELS env var or '{default_models_csv}')."
+        ),
+    )
+    raw_timeout = os.environ.get("GEMINI_TIMEOUT_SEC")
+    default_timeout = (
+        raw_timeout.strip()
+        if raw_timeout is not None and raw_timeout.strip() != ""
+        else DEFAULT_GEMINI_TIMEOUT_SEC
+    )
+    parser.add_argument(
+        "--gemini-timeout",
+        type=_positive_float,
+        default=default_timeout,
+        help=(
+            "Per-request Gemini HTTP timeout in seconds (defaults to "
+            f"GEMINI_TIMEOUT_SEC env var or {DEFAULT_GEMINI_TIMEOUT_SEC})."
+        ),
+    )
+    raw_interval = os.environ.get("GEMINI_REQUEST_INTERVAL_SEC")
+    default_interval = (
+        raw_interval.strip()
+        if raw_interval is not None and raw_interval.strip() != ""
+        else DEFAULT_GEMINI_REQUEST_INTERVAL_SEC
+    )
+    parser.add_argument(
+        "--gemini-request-interval",
+        type=_non_negative_float,
+        default=default_interval,
+        help=(
+            "Minimum seconds between consecutive Gemini requests (defaults to "
+            "GEMINI_REQUEST_INTERVAL_SEC env var or "
+            f"{DEFAULT_GEMINI_REQUEST_INTERVAL_SEC}; pass 0 to disable)."
         ),
     )
     parser.add_argument(
@@ -1178,7 +1337,14 @@ def main(argv: list[str] | None = None) -> int:
 
     drive = GoogleDriveAdapter.from_env(sa_key)
     classifier = (
-        GeminiAdapter(gemini_key, models=gemini_models) if gemini_key else None
+        GeminiAdapter(
+            gemini_key,
+            models=gemini_models,
+            timeout_seconds=args.gemini_timeout,
+            request_interval_seconds=args.gemini_request_interval,
+        )
+        if gemini_key
+        else None
     )
 
     started_at = datetime.now(EASTERN_TZ)
