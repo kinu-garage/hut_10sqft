@@ -1,7 +1,130 @@
 # Google Cloud & Gemini Usage (`gdrive_sorter`)
 
 Operational guide, API usage profile, and known limitations for
-`hut_10sqft_lib.gdrive_sorter` (`gdrive-sorter`).
+[`hut_10sqft_lib.gdrive_sorter`](../hut_10sqft_lib/gdrive_sorter.py).
+
+## What can it do?
+
+`gdrive-sorter` automates triaging and filing incoming documents (such as
+scanned mail, receipts, statements, and tax forms) in a Google Drive folder:
+
+- **Reads both text and scanned documents:** Extracts text directly from
+  text-based PDFs, Google Docs/Sheets, and plain text files, and uses Gemini
+  multimodal OCR when a PDF is scanned or an image is uploaded.
+- **Sorts files using priority-ordered rules:** Evaluates your rules
+  top-to-bottom using keyword matching (`text_match`), regex + AI fallback
+  (`hybrid_match`), or AI classification (`llm_classifier`)—for example,
+  flagging bills or notices that need action, filing financial statements, or
+  routing tax documents.
+- **Organizes files in Google Drive automatically:** Moves each matched file
+  into its target folder right after screening (and can automatically create
+  and file into a `<YYYY>` year subfolder), while optionally moving cleanly
+  screened unmatched files into a separate archive folder (see the
+  [Example](#example) folder layout below).
+- **Posts a Markdown run summary:** Prints a categorized report (such as *Action
+  Required*, *Other Parties*, *Filed*, and *Errors*) with direct Google Drive
+  links, and can post it as a comment on a GitHub issue for follow-up.
+- **Safe and resilient execution:** Supports `--dry-run` previews without
+  modifying Drive, `--max-files` batching, and automatic fallback across Gemini
+  models if a rate or quota limit is hit.
+
+## How to integrate
+
+`gdrive-sorter` is exposed as a console script by `hut_10sqft_lib` (or invoked via
+`python3 -m hut_10sqft_lib.gdrive_sorter`) and is designed to run either locally
+or on a schedule (for example, via a nightly GitHub Actions workflow).
+
+### Configuration
+
+1. **Create a rules YAML file** (see
+   [`gdrive_sorter.rules.example.yaml`](../gdrive_sorter.rules.example.yaml)
+   for a full template). Rules are evaluated **top-to-bottom**, and the **first
+   matching rule wins**:
+   - `type`:
+     - `text_match`: Deterministic case-insensitive substring match against
+       filename and extracted text (`patterns`).
+     - `hybrid_match`: Runs deterministic `regex_patterns` first, falling back
+       to Gemini (`prompt`) only if no regex matches.
+     - `llm_classifier`: Evaluates the document using Gemini (`prompt`).
+   - `target_folder_id`: Destination Google Drive folder ID (supports
+     `${ENV_VAR}` expansion, such as `${ACTION_REQUIRED_FOLDER_ID}`).
+   - `subfolder_mode`: `none` (default, move directly into `target_folder_id`)
+     or `current_year` (lazily look up or create a `<YYYY>` subfolder inside
+     `target_folder_id`, defaulting to the current Eastern Time year unless
+     overridden with `--tax-year`).
+   - `report_section`: `action_required`, `other_parties`, or `filed` (controls
+     grouping in the Markdown summary report).
+
+2. **Supply credentials and folder IDs** via environment variables and/or CLI
+   flags (in CI, store secrets and variables in your repository's
+   [GitHub Actions Secrets and Variables](https://docs.github.com/en/actions/how-tos/writing-workflows/choosing-what-your-workflow-does/store-information-in-variables)
+   at `https://github.com/<owner>/<repo>/settings/secrets/actions`):
+   - `GDRIVE_SERVICE_ACCOUNT_KEY` *(required)*: Service Account JSON string or
+     file path. Generate the key in
+     [Google Cloud Console — Service Accounts](https://console.cloud.google.com/iam-admin/serviceaccounts)
+     (with the [Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com)
+     enabled) and store it as a GitHub Actions **Secret**.
+   - `GEMINI_API_KEY` *(required when any rule uses `llm_classifier` or
+     `hybrid_match`)*: Generate an API key in
+     [Google AI Studio — API Keys](https://aistudio.google.com/apikey) and
+     store it as a GitHub Actions **Secret**.
+   - `SOURCE_FOLDER_ID` / `--source-folder-id` *(required)*: Google Drive folder
+     ID to scan. Copy the `<FOLDER_ID>` suffix from the folder URL in Google
+     Drive (`https://drive.google.com/drive/folders/<FOLDER_ID>`) and store it
+     as a GitHub Actions **Variable** (or pass via CLI).
+   - `UNMATCHED_FOLDER_ID` / `--unmatched-folder-id` *(optional)*: Google Drive
+     folder ID for cleanly screened files that match no rule (must differ from
+     `SOURCE_FOLDER_ID`). Obtain from the Google Drive folder URL and store as
+     a GitHub Actions **Variable**.
+   - `REPORT_ISSUE_URL` / `--report-issue-url` *(optional)*: GitHub issue URL
+     (`https://github.com/<owner>/<repo>/issues/<number>`) where the Markdown
+     run summary is posted as a comment. Requires `GITHUB_TOKEN` (from
+     [GitHub Actions automatic token](https://docs.github.com/en/actions/security-for-github-actions/security-guides/automatic-token-authentication))
+     or `REPORT_GITHUB_TOKEN` (generated at
+     [GitHub Personal Access Tokens](https://github.com/settings/tokens)).
+   - Useful optional flags: `--dry-run`, `--post-report-on-dry-run`,
+     `--max-files <N>`, `--tax-year <YYYY>`, `--gemini-model` /
+     `--gemini-fallback-models` (see available model IDs in
+     [Gemini API Models](https://ai.google.dev/gemini-api/docs/models) and
+     quotas in [Google AI Studio Rate Limits](https://aistudio.google.com/rate-limit)).
+
+3. **Run the sorter** (start with `--dry-run` to verify rule matching without
+   moving files):
+
+   ```bash
+   gdrive-sorter \
+     --config /path/to/rules.yaml \
+     --source-folder-id "$SOURCE_FOLDER_ID" \
+     --unmatched-folder-id "$UNMATCHED_FOLDER_ID" \
+     --dry-run
+   ```
+
+### Example
+Example directory and file structure that the tool scans (name of files/dirs are configurable):
+
+```text
+folder-tobe-scanned (SOURCE_FOLDER_ID)
+├── a.pdf                  # Incoming file; stays here only if an error occurs (for retry)
+├── b.pdf                  # Incoming file; moved immediately once screened
+├── _screened/             # UNMATCHED_FOLDER_ID: cleanly screened files matching no rule
+└── action-required/       # target_folder_id (e.g. ACTION_REQUIRED_FOLDER_ID): matched rule destination
+```
+
+- `folder-tobe-scanned` (`SOURCE_FOLDER_ID`) is the only folder scanned for
+  incoming files; `GoogleDriveAdapter.list_files()` ignores subfolders inside
+  it, so destination/unmatched folders such as `_screened` or `action-required`
+  can safely live either inside `folder-tobe-scanned` (inheriting Service
+  Account permissions) or elsewhere in Google Drive.
+- **Matched files** are moved immediately into the winning rule's
+  `target_folder_id` (or its `<YYYY>` subfolder when `subfolder_mode:
+  current_year` is set), such as `action-required/`.
+- **Unmatched files** (cleanly screened, no rule matched) are moved into
+  `_screened/` when `UNMATCHED_FOLDER_ID` / `--unmatched-folder-id` is set, or
+  left in `folder-tobe-scanned` if omitted.
+- **Errored files** (for example, transient `HTTP 503` or extraction failures)
+  are never moved and remain in `folder-tobe-scanned` to be retried on the next
+  run.
+
 
 ## Google Cloud & AI Studio Credentials
 
