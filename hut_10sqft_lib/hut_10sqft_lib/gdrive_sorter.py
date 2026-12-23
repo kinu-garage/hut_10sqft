@@ -40,6 +40,7 @@ GDOC_MIME = "application/vnd.google-apps.document"
 GSHEET_MIME = "application/vnd.google-apps.spreadsheet"
 PDF_MIME = "application/pdf"
 IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp"}
+SUPPORTED_TEXT_MIMES = frozenset({"application/json", "application/csv"})
 MAX_MULTIMODAL_BYTES = 15 * 1024 * 1024
 MIN_PDF_TEXT_CHARS = 40
 DEFAULT_GEMINI_MODELS: tuple[str, ...] = (
@@ -589,6 +590,16 @@ def extract_pdf_text(data: bytes) -> str:
         raise ContentExtractionError("PDF text extraction failed") from None
 
 
+def is_supported_mime_type(mime_type: str) -> bool:
+    """Return True if extract_file_content examines content for this MIME type."""
+    return (
+        mime_type in {GDOC_MIME, GSHEET_MIME, PDF_MIME}
+        or mime_type in IMAGE_MIMES
+        or mime_type.startswith("text/")
+        or mime_type in SUPPORTED_TEXT_MIMES
+    )
+
+
 def extract_file_content(
     drive: DriveClient,
     classifier: ClassifierClient | None,
@@ -622,10 +633,7 @@ def extract_file_content(
         )
         return text, raw_bytes
 
-    if mime_type.startswith("text/") or mime_type in {
-        "application/json",
-        "application/csv",
-    }:
+    if mime_type.startswith("text/") or mime_type in SUPPORTED_TEXT_MIMES:
         raw_bytes = drive.download_bytes(file_id)
         return raw_bytes.decode("utf-8", errors="replace"), None
 
@@ -853,6 +861,21 @@ def process_files(
             )
 
             if matched_rule is None:
+                if not is_supported_mime_type(mime_type):
+                    reason_msg = (
+                        f"unsupported MIME type '{mime_type or 'unknown'}' "
+                        "(content not examined)"
+                    )
+                    LOGGER.info(
+                        "SKIPPED | file='%s' (%s) | %s",
+                        filename,
+                        file_id,
+                        reason_msg,
+                    )
+                    decision.reason = reason_msg
+                    decisions.append(decision)
+                    continue
+
                 if not normalized_unmatched_id:
                     LOGGER.info(
                         "SKIPPED | file='%s' (%s) | no rule matched", filename, file_id
@@ -987,6 +1010,8 @@ def format_report_markdown(
                     f"- [{d.filename}]({d.file_url})  (unmatched -> "
                     f"[{d.destination_folder_name}]({d.destination_folder_url}))"
                 )
+            elif d.reason and d.reason != "no rule matched":
+                lines.append(f"- [{d.filename}]({d.file_url})  (skipped: {d.reason})")
             else:
                 lines.append(f"- [{d.filename}]({d.file_url})  (skipped: unmatched)")
         for d in error_items:
@@ -1116,6 +1141,13 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s [%(levelname)s] %(message)s",
         datefmt="%Y-%m-%dT%H:%M:%S%z",
     )
+    if os.environ.get("GEMINI_MODEL", "").strip() and not os.environ.get(
+        "GEMINI_MODELS", ""
+    ).strip():
+        LOGGER.warning(
+            "GEMINI_MODEL is no longer supported and is ignored; set GEMINI_MODELS "
+            "(or pass --gemini-models) instead."
+        )
     args = build_arg_parser().parse_args(argv)
 
     source_folder_id = args.source_folder_id.strip()

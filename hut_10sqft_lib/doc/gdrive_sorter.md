@@ -65,9 +65,11 @@ or on a schedule (for example, via a nightly GitHub Actions workflow).
      (with the [Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com)
      enabled) and store it as a GitHub Actions **Secret**.
    - `GEMINI_API_KEY` *(required when any rule uses `llm_classifier` or
-     `hybrid_match`)*: Generate an API key in
+     `hybrid_match`, **and also required for Gemini OCR on scanned PDFs and
+     images even when using `text_match`-only rules**)*: Generate an API key in
      [Google AI Studio — API Keys](https://aistudio.google.com/apikey) and
-     store it as a GitHub Actions **Secret**.
+     store it as a GitHub Actions **Secret**. Without this key, image
+     extraction returns empty text and scanned PDFs are not OCR'd.
    - `SOURCE_FOLDER_ID` / `--source-folder-id` *(required)*: Google Drive folder
      ID to scan. Copy the `<FOLDER_ID>` suffix from the folder URL in Google
      Drive (`https://drive.google.com/drive/folders/<FOLDER_ID>`) and store it
@@ -160,6 +162,10 @@ folder-tobe-scanned (SOURCE_FOLDER_ID)
   `gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite`). The first model
   in the list is used as the primary default, and any subsequent models act as
   fallbacks in priority order (pass a single model ID to disable fallback).
+- **Migration note:** The legacy `GEMINI_MODEL` environment variable and
+  `--gemini-model` flag have been replaced by `GEMINI_MODELS` /
+  `--gemini-models`. If `GEMINI_MODEL` is set while `GEMINI_MODELS` is unset,
+  `gdrive-sorter` logs a warning and uses `DEFAULT_GEMINI_MODELS`.
 - Legacy models such as `gemini-2.5-flash` are deprecated and return `HTTP 404`
   on new projects/keys.
 
@@ -265,8 +271,11 @@ model** on your Google Cloud / AI Studio project rather than per API key.
 - **Drain large backlogs in bounded batches:** Use `--max-files <N>` on manual
   runs to keep execution within Free Tier RPD quotas or test rule changes
   quickly without scanning the entire folder.
-- **Drive shortcuts caution (`application/vnd.google-apps.shortcut`):**
-  `GoogleDriveAdapter.list_files()` excludes folders, but does **not** currently
-  exclude Google Drive shortcuts. Avoid placing Drive shortcuts inside
-  `SOURCE_FOLDER_ID`, especially when `--unmatched-folder-id` is enabled, as
-  shortcuts may otherwise be treated as unmatched items and relocated.
+- **Unsupported MIME types & Drive shortcuts (`application/vnd.google-apps.shortcut`):**
+  Files with unsupported MIME types whose content is not examined by
+  `extract_file_content()` are skipped in place (never moved to
+  `UNMATCHED_FOLDER_ID`) and reported as `skipped: unsupported MIME type ...`
+  when no rule matches. `GoogleDriveAdapter.list_files()` excludes folders,
+  but does **not** exclude Google Drive shortcuts (`application/vnd.google-apps.shortcut`);
+  avoid placing Drive shortcuts inside `SOURCE_FOLDER_ID`, as shortcuts whose
+  filenames happen to match a rule could still be routed.

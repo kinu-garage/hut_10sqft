@@ -1250,6 +1250,108 @@ rules:
                 "fld_env_scr",
             )
 
+    def test_unsupported_mime_types_skipped_without_unmatched_move(self):
+        tz = ZoneInfo("America/New_York")
+        started = datetime(2026, 12, 23, 3, 0, tzinfo=tz)
+        ended = datetime(2026, 12, 23, 3, 1, tzinfo=tz)
+        folders = self._folders()
+        folders["fld_screened"] = {
+            "id": "fld_screened",
+            "name": "_screened",
+            "webViewLink": "https://drive.google.com/drive/folders/fld_screened",
+        }
+        files = [
+            {
+                "id": "f_bin",
+                "name": "archive.bin",
+                "mimeType": "application/octet-stream",
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/f_bin/view",
+            },
+            {
+                "id": "f_shortcut",
+                "name": "SharedLink",
+                "mimeType": "application/vnd.google-apps.shortcut",
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/f_shortcut/view",
+            },
+            {
+                "id": "f_txt",
+                "name": "newsletter.txt",
+                "mimeType": "text/plain",
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/f_txt/view",
+            },
+        ]
+        drive = FakeDrive(
+            files,
+            folders=folders,
+            contents={"f_txt": b"Routine neighborhood newsletter."},
+        )
+        decisions = gdrive_sorter.process_files(
+            drive=drive,
+            classifier=FakeClassifier(),
+            source_folder_id="fld_src",
+            rules=make_test_rules(),
+            tax_year="2026",
+            dry_run=False,
+            unmatched_folder_id="fld_screened",
+        )
+        self.assertEqual(drive.moves, [("f_txt", "fld_screened", ["fld_src"])])
+        by_id = {d.file_id: d for d in decisions}
+        for unsupported_id, expected_mime in (
+            ("f_bin", "application/octet-stream"),
+            ("f_shortcut", "application/vnd.google-apps.shortcut"),
+        ):
+            dec = by_id[unsupported_id]
+            self.assertFalse(dec.moved)
+            self.assertEqual(dec.destination_folder_id, "")
+            self.assertIn("unsupported MIME type", dec.reason)
+            self.assertIn(expected_mime, dec.reason)
+            self.assertIn("content not examined", dec.reason)
+
+        report = gdrive_sorter.format_report_markdown(
+            decisions, started_at=started, ended_at=ended, dry_run=False
+        )
+        self.assertIn(
+            "(skipped: unsupported MIME type 'application/octet-stream' (content not examined))",
+            report,
+        )
+        self.assertIn(
+            "(skipped: unsupported MIME type 'application/vnd.google-apps.shortcut' "
+            "(content not examined))",
+            report,
+        )
+        self.assertIn(
+            "(unmatched -> [_screened](https://drive.google.com/drive/folders/fld_screened))",
+            report,
+        )
+
+    def test_main_warns_when_legacy_gemini_model_env_set(self):
+        with patch.dict(
+            os.environ, {"GEMINI_MODEL": "gemini-2.5-flash"}, clear=False
+        ):
+            os.environ.pop("GEMINI_MODELS", None)
+            os.environ.pop("SOURCE_FOLDER_ID", None)
+            with patch.object(gdrive_sorter.LOGGER, "warning") as mock_warn:
+                ret = gdrive_sorter.main(["--config", "unused.yaml"])
+            self.assertEqual(ret, 2)
+            mock_warn.assert_called_once()
+            warn_msg = mock_warn.call_args[0][0]
+            self.assertIn("GEMINI_MODEL", warn_msg)
+            self.assertIn("GEMINI_MODELS", warn_msg)
+
+        with patch.dict(
+            os.environ,
+            {"GEMINI_MODEL": "gemini-2.5-flash", "GEMINI_MODELS": "gemini-3.8-flash"},
+            clear=False,
+        ):
+            os.environ.pop("SOURCE_FOLDER_ID", None)
+            with patch.object(gdrive_sorter.LOGGER, "warning") as mock_warn:
+                ret = gdrive_sorter.main(["--config", "unused.yaml"])
+            self.assertEqual(ret, 2)
+            mock_warn.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

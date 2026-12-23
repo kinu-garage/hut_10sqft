@@ -22,6 +22,9 @@ Key points:
   `gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite`, where the 1st
   entry is primary) and aborts cleanly once the final configured model also
   fails with `HTTP 429` or `HTTP 404` (`HTTP 401`/`403` aborts immediately).
+  *(Migration note: `GEMINI_MODEL` / `--gemini-model` has been replaced by
+  `GEMINI_MODELS` / `--gemini-models`; a warning is logged if `GEMINI_MODEL` is
+  set while `GEMINI_MODELS` is unset.)*
 - Free Tier prompts/documents may be used by Google for product improvement;
   enabling Paid Tier 1 billing opts out of training usage and raises limits.
 - Use `--max-files` to bound large backlogs and `--unmatched-folder-id`
