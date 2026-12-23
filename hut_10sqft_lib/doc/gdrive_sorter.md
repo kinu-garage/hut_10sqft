@@ -83,10 +83,10 @@ or on a schedule (for example, via a nightly GitHub Actions workflow).
      or `REPORT_GITHUB_TOKEN` (generated at
      [GitHub Personal Access Tokens](https://github.com/settings/tokens)).
    - Useful optional flags: `--dry-run`, `--post-report-on-dry-run`,
-     `--max-files <N>`, `--tax-year <YYYY>`, `--gemini-model` /
-     `--gemini-fallback-models` (see available model IDs in
-     [Gemini API Models](https://ai.google.dev/gemini-api/docs/models) and
-     quotas in [Google AI Studio Rate Limits](https://aistudio.google.com/rate-limit)).
+     `--max-files <N>`, `--tax-year <YYYY>`, `--gemini-models` (see available
+     model IDs in [Gemini API Models](https://ai.google.dev/gemini-api/docs/models)
+     and quotas in
+     [Google AI Studio Rate Limits](https://aistudio.google.com/rate-limit)).
 
 3. **Run the sorter** (start with `--dry-run` to verify rule matching without
    moving files):
@@ -155,11 +155,11 @@ folder-tobe-scanned (SOURCE_FOLDER_ID)
 
 - Create an API key in [Google AI Studio](https://aistudio.google.com/)
   (modern keys typically use the `AQ.` prefix).
-- The default primary model is `gemini-3.8-flash` (`DEFAULT_GEMINI_MODEL`),
-  which can be overridden via `GEMINI_MODEL` or `--gemini-model`.
-- An ordered fallback list can be configured via `GEMINI_FALLBACK_MODELS` or
-  `--gemini-fallback-models` (defaulting to
-  `gemini-3.6-flash,gemini-3.5-flash-lite`; pass `""` to disable fallback).
+- Models are configured as a single ordered list via `GEMINI_MODELS` or
+  `--gemini-models` (`DEFAULT_GEMINI_MODELS`:
+  `gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite`). The first model
+  in the list is used as the primary default, and any subsequent models act as
+  fallbacks in priority order (pass a single model ID to disable fallback).
 - Legacy models such as `gemini-2.5-flash` are deprecated and return `HTTP 404`
   on new projects/keys.
 
@@ -226,8 +226,8 @@ model** on your Google Cloud / AI Studio project rather than per API key.
 - **Automatic model fallback (`HTTP 429` / `HTTP 404`):** When the active
   model returns `HTTP 429` (quota exhausted) or `HTTP 404` (unavailable/retired
   model), `GeminiAdapter` automatically switches to the next model in
-  `GEMINI_FALLBACK_MODELS` (by default `gemini-3.8-flash` -> `gemini-3.6-flash`
-  -> `gemini-3.5-flash-lite`) and retries the request immediately. The switch
+  `GEMINI_MODELS` (by default `gemini-3.8-flash` -> `gemini-3.6-flash` ->
+  `gemini-3.5-flash-lite`) and retries the request immediately. The switch
   remains sticky for the rest of the run so already-exhausted models are not
   retried.
 - **Fatal exhaustion & auth abort (`FatalClassifierError`):**

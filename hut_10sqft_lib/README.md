@@ -18,10 +18,10 @@ Key points:
   screening** before advancing to the next file.
 - Gemini Free Tier quotas are tracked per model with tight RPM/RPD limits. On
   `HTTP 429`/`404`, `gdrive-sorter` automatically switches to the next model in
-  `GEMINI_FALLBACK_MODELS` / `--gemini-fallback-models` (default:
-  `gemini-3.6-flash,gemini-3.5-flash-lite`) and aborts cleanly once the final
-  configured model also fails with `HTTP 429` or `HTTP 404` (`HTTP 401`/`403`
-  aborts immediately).
+  `GEMINI_MODELS` / `--gemini-models` (default:
+  `gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite`, where the 1st
+  entry is primary) and aborts cleanly once the final configured model also
+  fails with `HTTP 429` or `HTTP 404` (`HTTP 401`/`403` aborts immediately).
 - Free Tier prompts/documents may be used by Google for product improvement;
   enabling Paid Tier 1 billing opts out of training usage and raises limits.
 - Use `--max-files` to bound large backlogs and `--unmatched-folder-id`

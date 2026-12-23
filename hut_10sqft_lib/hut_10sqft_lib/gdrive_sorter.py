@@ -26,7 +26,7 @@ import logging
 import os
 import re
 import sys
-from typing import Any, Iterator, Protocol
+from typing import Any, Iterator, Protocol, Sequence
 import urllib.error
 import urllib.request
 import warnings
@@ -42,8 +42,8 @@ PDF_MIME = "application/pdf"
 IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp"}
 MAX_MULTIMODAL_BYTES = 15 * 1024 * 1024
 MIN_PDF_TEXT_CHARS = 40
-DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
-DEFAULT_GEMINI_FALLBACK_MODELS: tuple[str, ...] = (
+DEFAULT_GEMINI_MODELS: tuple[str, ...] = (
+    "gemini-3.8-flash",
     "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
 )
@@ -312,16 +312,18 @@ class GeminiAdapter:
     def __init__(
         self,
         api_key: str,
-        model: str = DEFAULT_GEMINI_MODEL,
-        fallback_models: list[str] | tuple[str, ...] | None = None,
+        models: Sequence[str] | str = DEFAULT_GEMINI_MODELS,
     ) -> None:
         from google import genai
 
-        candidates: list[str] = []
-        for raw_name in [model, *(fallback_models or ())]:
-            cleaned = (raw_name or "").strip()
-            if cleaned and cleaned not in candidates:
-                candidates.append(cleaned)
+        if isinstance(models, str):
+            candidates = parse_model_list(models)
+        else:
+            candidates = []
+            for raw_name in models:
+                cleaned = (raw_name or "").strip()
+                if cleaned and cleaned not in candidates:
+                    candidates.append(cleaned)
         if not candidates:
             raise ValueError("At least one non-empty Gemini model must be specified")
 
@@ -371,7 +373,7 @@ class GeminiAdapter:
                         ) from None
                     raise FatalClassifierError(
                         f"Gemini API returned HTTP {code} for model '{current_model}' "
-                        "(verify GEMINI_API_KEY and GEMINI_MODEL)"
+                        "(verify GEMINI_API_KEY and GEMINI_MODELS)"
                     ) from None
                 if code is not None:
                     raise ClassificationError(
@@ -1066,21 +1068,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "(defaults to current ET year)."
         ),
     )
+    default_models_csv = ",".join(DEFAULT_GEMINI_MODELS)
     parser.add_argument(
-        "--gemini-model",
-        default=os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL),
-        help=f"Primary Gemini model ID (default: {DEFAULT_GEMINI_MODEL}).",
-    )
-    parser.add_argument(
-        "--gemini-fallback-models",
-        default=os.environ.get(
-            "GEMINI_FALLBACK_MODELS",
-            ",".join(DEFAULT_GEMINI_FALLBACK_MODELS),
-        ),
+        "--gemini-models",
+        default=os.environ.get("GEMINI_MODELS", default_models_csv),
         help=(
-            "Comma-separated fallback Gemini model IDs to switch to sequentially on "
-            "HTTP 429/404 (pass '' to disable; defaults to GEMINI_FALLBACK_MODELS env "
-            f"var or '{','.join(DEFAULT_GEMINI_FALLBACK_MODELS)}')."
+            "Ordered comma-separated Gemini model IDs (1st is primary; subsequent "
+            "entries are fallbacks on HTTP 429/404; defaults to GEMINI_MODELS env "
+            f"var or '{default_models_csv}')."
         ),
     )
     parser.add_argument(
@@ -1142,15 +1137,16 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    gemini_models = parse_model_list(args.gemini_models)
+    if gemini_key and not gemini_models:
+        LOGGER.error(
+            "GEMINI_MODELS (or --gemini-models) must contain at least one model ID."
+        )
+        return 2
+
     drive = GoogleDriveAdapter.from_env(sa_key)
     classifier = (
-        GeminiAdapter(
-            gemini_key,
-            model=args.gemini_model,
-            fallback_models=parse_model_list(args.gemini_fallback_models),
-        )
-        if gemini_key
-        else None
+        GeminiAdapter(gemini_key, models=gemini_models) if gemini_key else None
     )
 
     started_at = datetime.now(EASTERN_TZ)

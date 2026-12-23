@@ -670,38 +670,34 @@ rules:
         self.assertFalse(pypdf_root.disabled)
 
     def test_default_model_and_cli_max_files_arg(self):
-        self.assertEqual(gdrive_sorter.DEFAULT_GEMINI_MODEL, "gemini-3.8-flash")
         self.assertEqual(
-            gdrive_sorter.DEFAULT_GEMINI_FALLBACK_MODELS,
-            ("gemini-3.6-flash", "gemini-3.5-flash-lite"),
+            gdrive_sorter.DEFAULT_GEMINI_MODELS,
+            ("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"),
         )
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("GEMINI_MODEL", None)
-            os.environ.pop("GEMINI_FALLBACK_MODELS", None)
+            os.environ.pop("GEMINI_MODELS", None)
             parser = gdrive_sorter.build_arg_parser()
             parsed_default = parser.parse_args(["--config", "c.yaml"])
-            self.assertEqual(parsed_default.gemini_model, "gemini-3.8-flash")
             self.assertEqual(
-                parsed_default.gemini_fallback_models,
-                "gemini-3.6-flash,gemini-3.5-flash-lite",
+                parsed_default.gemini_models,
+                "gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite",
             )
             self.assertIsNone(parsed_default.max_files)
 
-        with patch.dict(
-            os.environ, {"GEMINI_FALLBACK_MODELS": "m1, m2, m1"}, clear=False
-        ):
+        with patch.dict(os.environ, {"GEMINI_MODELS": "m1, m2, m1"}, clear=False):
             parser_env = gdrive_sorter.build_arg_parser()
             parsed_env = parser_env.parse_args(["--config", "c.yaml"])
             self.assertEqual(
-                gdrive_sorter.parse_model_list(parsed_env.gemini_fallback_models),
+                gdrive_sorter.parse_model_list(parsed_env.gemini_models),
                 ["m1", "m2"],
             )
 
-        parsed_disabled = parser.parse_args(
-            ["--config", "c.yaml", "--gemini-fallback-models", ""]
+        parsed_single = parser.parse_args(
+            ["--config", "c.yaml", "--gemini-models", "gemini-3.5-flash-lite"]
         )
         self.assertEqual(
-            gdrive_sorter.parse_model_list(parsed_disabled.gemini_fallback_models), []
+            gdrive_sorter.parse_model_list(parsed_single.gemini_models),
+            ["gemini-3.5-flash-lite"],
         )
 
         parsed_max = parser.parse_args(["--config", "c.yaml", "--max-files", "5"])
@@ -711,6 +707,15 @@ rules:
             with self.assertRaises(SystemExit) as ctx:
                 parser.parse_args(["--config", "c.yaml", "--max-files", bad_val])
             self.assertEqual(ctx.exception.code, 2)
+
+        fake_genai = types.SimpleNamespace(Client=lambda api_key: object())
+        with patch.dict(
+            sys.modules,
+            {"google": types.SimpleNamespace(genai=fake_genai), "google.genai": fake_genai},
+        ):
+            for empty_models in ([], ""):
+                with self.assertRaises(ValueError):
+                    gdrive_sorter.GeminiAdapter("k", models=empty_models)
 
     def test_gemini_adapter_http_error_classification_and_sanitization(self):
         class FakeApiError(Exception):
@@ -751,7 +756,7 @@ rules:
         for fatal_code in (401, 403, 404, 429):
             err = FakeApiError(fatal_code, f"SECRET_API_DETAIL code {fatal_code}")
             with patch.dict(sys.modules, make_fake_genai(err)):
-                adapter = gdrive_sorter.GeminiAdapter("k", model="gemini-3.8-flash")
+                adapter = gdrive_sorter.GeminiAdapter("k", models=["gemini-3.8-flash"])
                 with self.assertRaises(gdrive_sorter.FatalClassifierError) as ctx_cls:
                     adapter.classify(
                         filename="doc.txt",
@@ -772,7 +777,7 @@ rules:
 
         transient_err = FakeApiError(503, "SECRET_API_DETAIL service unavailable")
         with patch.dict(sys.modules, make_fake_genai(transient_err)):
-            adapter = gdrive_sorter.GeminiAdapter("k", model="gemini-3.8-flash")
+            adapter = gdrive_sorter.GeminiAdapter("k", models=["gemini-3.8-flash"])
             with self.assertRaises(gdrive_sorter.ClassificationError) as ctx_trans_cls:
                 adapter.classify(filename="doc.txt", text="hello", prompt="Classify")
             self.assertNotIsInstance(
@@ -846,8 +851,7 @@ rules:
         with patch.dict(sys.modules, mods):
             adapter = gdrive_sorter.GeminiAdapter(
                 "k",
-                model="gemini-3.8-flash",
-                fallback_models=["gemini-3.6-flash", "gemini-3.5-flash-lite"],
+                models="gemini-3.8-flash, gemini-3.6-flash, gemini-3.5-flash-lite",
             )
             matched, reason = adapter.classify(
                 filename="a.txt", text="hello", prompt="Classify"
@@ -881,8 +885,7 @@ rules:
         with patch.dict(sys.modules, mods_ocr):
             adapter = gdrive_sorter.GeminiAdapter(
                 "k",
-                model="gemini-3.8-flash",
-                fallback_models=["gemini-3.6-flash"],
+                models=["gemini-3.8-flash", "gemini-3.6-flash"],
             )
             text = adapter.extract_text_from_bytes(b"img", "image/png", "scan.png")
             self.assertEqual(text, "extracted ocr text")
@@ -897,8 +900,7 @@ rules:
             with patch.dict(sys.modules, mods_auth):
                 adapter = gdrive_sorter.GeminiAdapter(
                     "k",
-                    model="gemini-3.8-flash",
-                    fallback_models=["gemini-3.6-flash", "gemini-3.5-flash-lite"],
+                    models=["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
                 )
                 with self.assertRaises(gdrive_sorter.FatalClassifierError):
                     adapter.classify(filename="a.txt", text="hi", prompt="Classify")
@@ -911,8 +913,7 @@ rules:
         with patch.dict(sys.modules, mods_all):
             adapter = gdrive_sorter.GeminiAdapter(
                 "k",
-                model="gemini-3.8-flash",
-                fallback_models=["gemini-3.6-flash", "gemini-3.5-flash-lite"],
+                models=["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
             )
             with self.assertRaises(gdrive_sorter.FatalClassifierError) as ctx_all:
                 adapter.classify(filename="a.txt", text="hi", prompt="Classify")
@@ -926,7 +927,7 @@ rules:
                 ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
             )
 
-        # Scenario 5: Duplicate primary/fallback models are tried only once
+        # Scenario 5: Duplicate models are tried only once
         mods_dup, calls_dup = make_fake_genai(
             lambda m: FakeApiError(429, "quota")
             if m == "gemini-3.6-flash"
@@ -935,8 +936,7 @@ rules:
         with patch.dict(sys.modules, mods_dup):
             adapter = gdrive_sorter.GeminiAdapter(
                 "k",
-                model="gemini-3.6-flash",
-                fallback_models=["gemini-3.6-flash", "gemini-3.5-flash-lite"],
+                models=["gemini-3.6-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
             )
             matched, _ = adapter.classify(filename="a.txt", text="hi", prompt="Classify")
             self.assertFalse(matched)
