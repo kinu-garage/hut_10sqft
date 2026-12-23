@@ -671,12 +671,38 @@ rules:
 
     def test_default_model_and_cli_max_files_arg(self):
         self.assertEqual(gdrive_sorter.DEFAULT_GEMINI_MODEL, "gemini-3.8-flash")
+        self.assertEqual(
+            gdrive_sorter.DEFAULT_GEMINI_FALLBACK_MODELS,
+            ("gemini-3.6-flash", "gemini-3.5-flash-lite"),
+        )
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("GEMINI_MODEL", None)
+            os.environ.pop("GEMINI_FALLBACK_MODELS", None)
             parser = gdrive_sorter.build_arg_parser()
             parsed_default = parser.parse_args(["--config", "c.yaml"])
             self.assertEqual(parsed_default.gemini_model, "gemini-3.8-flash")
+            self.assertEqual(
+                parsed_default.gemini_fallback_models,
+                "gemini-3.6-flash,gemini-3.5-flash-lite",
+            )
             self.assertIsNone(parsed_default.max_files)
+
+        with patch.dict(
+            os.environ, {"GEMINI_FALLBACK_MODELS": "m1, m2, m1"}, clear=False
+        ):
+            parser_env = gdrive_sorter.build_arg_parser()
+            parsed_env = parser_env.parse_args(["--config", "c.yaml"])
+            self.assertEqual(
+                gdrive_sorter.parse_model_list(parsed_env.gemini_fallback_models),
+                ["m1", "m2"],
+            )
+
+        parsed_disabled = parser.parse_args(
+            ["--config", "c.yaml", "--gemini-fallback-models", ""]
+        )
+        self.assertEqual(
+            gdrive_sorter.parse_model_list(parsed_disabled.gemini_fallback_models), []
+        )
 
         parsed_max = parser.parse_args(["--config", "c.yaml", "--max-files", "5"])
         self.assertEqual(parsed_max.max_files, 5)
@@ -722,7 +748,7 @@ rules:
                 "google.genai.types": fake_types,
             }
 
-        for fatal_code in (401, 403, 404):
+        for fatal_code in (401, 403, 404, 429):
             err = FakeApiError(fatal_code, f"SECRET_API_DETAIL code {fatal_code}")
             with patch.dict(sys.modules, make_fake_genai(err)):
                 adapter = gdrive_sorter.GeminiAdapter("k", model="gemini-3.8-flash")
@@ -744,26 +770,177 @@ rules:
                 self.assertIn("gemini-3.8-flash", str(ctx_ocr.exception))
                 self.assertNotIn("SECRET_API_DETAIL", str(ctx_ocr.exception))
 
-        rate_err = FakeApiError(429, "SECRET_API_DETAIL quota exceeded")
-        with patch.dict(sys.modules, make_fake_genai(rate_err)):
+        transient_err = FakeApiError(503, "SECRET_API_DETAIL service unavailable")
+        with patch.dict(sys.modules, make_fake_genai(transient_err)):
             adapter = gdrive_sorter.GeminiAdapter("k", model="gemini-3.8-flash")
-            with self.assertRaises(gdrive_sorter.ClassificationError) as ctx_rate_cls:
+            with self.assertRaises(gdrive_sorter.ClassificationError) as ctx_trans_cls:
                 adapter.classify(filename="doc.txt", text="hello", prompt="Classify")
             self.assertNotIsInstance(
-                ctx_rate_cls.exception, gdrive_sorter.FatalClassifierError
+                ctx_trans_cls.exception, gdrive_sorter.FatalClassifierError
             )
-            self.assertIn("HTTP 429", str(ctx_rate_cls.exception))
-            self.assertNotIn("SECRET_API_DETAIL", str(ctx_rate_cls.exception))
+            self.assertIn("HTTP 503", str(ctx_trans_cls.exception))
+            self.assertNotIn("SECRET_API_DETAIL", str(ctx_trans_cls.exception))
 
-            with self.assertRaises(gdrive_sorter.ClassificationError) as ctx_rate_ocr:
+            with self.assertRaises(gdrive_sorter.ClassificationError) as ctx_trans_ocr:
                 adapter.extract_text_from_bytes(
                     b"imgbytes", "image/png", "scan.png"
                 )
             self.assertNotIsInstance(
-                ctx_rate_ocr.exception, gdrive_sorter.FatalClassifierError
+                ctx_trans_ocr.exception, gdrive_sorter.FatalClassifierError
             )
-            self.assertIn("HTTP 429", str(ctx_rate_ocr.exception))
-            self.assertNotIn("SECRET_API_DETAIL", str(ctx_rate_ocr.exception))
+            self.assertIn("HTTP 503", str(ctx_trans_ocr.exception))
+            self.assertNotIn("SECRET_API_DETAIL", str(ctx_trans_ocr.exception))
+
+    def test_gemini_adapter_fallback_on_429_and_404_and_exhaustion(self):
+        class FakeApiError(Exception):
+            def __init__(self, code: int, message: str) -> None:
+                super().__init__(message)
+                self.code = code
+
+        def make_fake_genai(behavior):
+            called_models: list[str] = []
+
+            class FakeModels:
+                def generate_content(self, *, model: str, **kwargs):
+                    called_models.append(model)
+                    outcome = behavior(model)
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                    return types.SimpleNamespace(text=outcome)
+
+            class FakeClient:
+                def __init__(self, api_key: str) -> None:
+                    self.models = FakeModels()
+
+            class FakeGenerateContentConfig:
+                def __init__(self, **kwargs) -> None:
+                    pass
+
+            class FakePart:
+                @staticmethod
+                def from_bytes(*, data: bytes, mime_type: str):
+                    return {"data": data, "mime_type": mime_type}
+
+            fake_types = types.SimpleNamespace(
+                GenerateContentConfig=FakeGenerateContentConfig,
+                Part=FakePart,
+            )
+            fake_genai = types.SimpleNamespace(Client=FakeClient, types=fake_types)
+            fake_google = types.SimpleNamespace(genai=fake_genai)
+            modules = {
+                "google": fake_google,
+                "google.genai": fake_genai,
+                "google.genai.types": fake_types,
+            }
+            return modules, called_models
+
+        # Scenario 1: 3.8 hits 429 -> 3.6 hits 404 -> 3.5-lite succeeds and stays sticky
+        def chain_behavior(model: str):
+            if model == "gemini-3.8-flash":
+                return FakeApiError(429, "SECRET_QUOTA")
+            if model == "gemini-3.6-flash":
+                return FakeApiError(404, "SECRET_NOT_FOUND")
+            return '{"match": true, "reason": "ok"}'
+
+        mods, calls = make_fake_genai(chain_behavior)
+        with patch.dict(sys.modules, mods):
+            adapter = gdrive_sorter.GeminiAdapter(
+                "k",
+                model="gemini-3.8-flash",
+                fallback_models=["gemini-3.6-flash", "gemini-3.5-flash-lite"],
+            )
+            matched, reason = adapter.classify(
+                filename="a.txt", text="hello", prompt="Classify"
+            )
+            self.assertTrue(matched)
+            self.assertEqual(reason, "ok")
+            self.assertEqual(adapter.active_model, "gemini-3.5-flash-lite")
+            self.assertEqual(
+                calls,
+                ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
+            )
+
+            # Next call must go straight to active fallback model
+            adapter.classify(filename="b.txt", text="world", prompt="Classify")
+            self.assertEqual(
+                calls,
+                [
+                    "gemini-3.8-flash",
+                    "gemini-3.6-flash",
+                    "gemini-3.5-flash-lite",
+                    "gemini-3.5-flash-lite",
+                ],
+            )
+
+        # Scenario 2: Sticky fallback also works via extract_text_from_bytes OCR
+        mods_ocr, calls_ocr = make_fake_genai(
+            lambda m: FakeApiError(429, "quota")
+            if m == "gemini-3.8-flash"
+            else "extracted ocr text"
+        )
+        with patch.dict(sys.modules, mods_ocr):
+            adapter = gdrive_sorter.GeminiAdapter(
+                "k",
+                model="gemini-3.8-flash",
+                fallback_models=["gemini-3.6-flash"],
+            )
+            text = adapter.extract_text_from_bytes(b"img", "image/png", "scan.png")
+            self.assertEqual(text, "extracted ocr text")
+            self.assertEqual(adapter.active_model, "gemini-3.6-flash")
+            self.assertEqual(calls_ocr, ["gemini-3.8-flash", "gemini-3.6-flash"])
+
+        # Scenario 3: Auth errors (401/403) do NOT try fallback models
+        for auth_code in (401, 403):
+            mods_auth, calls_auth = make_fake_genai(
+                lambda m, c=auth_code: FakeApiError(c, "SECRET_AUTH")
+            )
+            with patch.dict(sys.modules, mods_auth):
+                adapter = gdrive_sorter.GeminiAdapter(
+                    "k",
+                    model="gemini-3.8-flash",
+                    fallback_models=["gemini-3.6-flash", "gemini-3.5-flash-lite"],
+                )
+                with self.assertRaises(gdrive_sorter.FatalClassifierError):
+                    adapter.classify(filename="a.txt", text="hi", prompt="Classify")
+                self.assertEqual(calls_auth, ["gemini-3.8-flash"])
+
+        # Scenario 4: All models return 429 -> FatalClassifierError listing all models
+        mods_all, calls_all = make_fake_genai(
+            lambda m: FakeApiError(429, f"SECRET_429_{m}")
+        )
+        with patch.dict(sys.modules, mods_all):
+            adapter = gdrive_sorter.GeminiAdapter(
+                "k",
+                model="gemini-3.8-flash",
+                fallback_models=["gemini-3.6-flash", "gemini-3.5-flash-lite"],
+            )
+            with self.assertRaises(gdrive_sorter.FatalClassifierError) as ctx_all:
+                adapter.classify(filename="a.txt", text="hi", prompt="Classify")
+            msg = str(ctx_all.exception)
+            self.assertIn("HTTP 429", msg)
+            for m in ("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"):
+                self.assertIn(m, msg)
+            self.assertNotIn("SECRET_429", msg)
+            self.assertEqual(
+                calls_all,
+                ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
+            )
+
+        # Scenario 5: Duplicate primary/fallback models are tried only once
+        mods_dup, calls_dup = make_fake_genai(
+            lambda m: FakeApiError(429, "quota")
+            if m == "gemini-3.6-flash"
+            else '{"match": false, "reason": "ok"}'
+        )
+        with patch.dict(sys.modules, mods_dup):
+            adapter = gdrive_sorter.GeminiAdapter(
+                "k",
+                model="gemini-3.6-flash",
+                fallback_models=["gemini-3.6-flash", "gemini-3.5-flash-lite"],
+            )
+            matched, _ = adapter.classify(filename="a.txt", text="hi", prompt="Classify")
+            self.assertFalse(matched)
+            self.assertEqual(calls_dup, ["gemini-3.6-flash", "gemini-3.5-flash-lite"])
 
     def test_process_files_aborts_immediately_on_fatal_classifier_error(self):
         class FatalOnFirstClassifyClassifier(FakeClassifier):

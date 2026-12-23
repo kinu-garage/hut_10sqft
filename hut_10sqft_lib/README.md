@@ -13,8 +13,13 @@ Key points:
 - Each file makes **1–3 Gemini calls** (1–2 for text documents, 2–3 for scanned
   PDFs/images), and files are moved in Drive **immediately after screening**
   before advancing to the next file.
-- Gemini Free Tier quotas have tight RPM/RPD limits (`HTTP 429`), whereas fatal
-  auth/model errors (`HTTP 401`/`403`/`404`) abort immediately.
+- Gemini Free Tier quotas are tracked per model with tight RPM/RPD limits. On
+  `HTTP 429`/`404`, `gdrive-sorter` automatically switches to the next model in
+  `GEMINI_FALLBACK_MODELS` / `--gemini-fallback-models` (default:
+  `gemini-3.6-flash,gemini-3.5-flash-lite`) and aborts cleanly once all models
+  are exhausted (`HTTP 401`/`403` aborts immediately).
+- Free Tier prompts/documents may be used by Google for product improvement;
+  enabling Paid Tier 1 billing opts out of training usage and raises limits.
 - Use `--max-files` to bound large backlogs and `--unmatched-folder-id`
   (`UNMATCHED_FOLDER_ID`) to move cleanly screened unmatched files out of the
   source folder so they are not re-scanned every run.

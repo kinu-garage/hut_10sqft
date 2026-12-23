@@ -43,6 +43,12 @@ IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp"}
 MAX_MULTIMODAL_BYTES = 15 * 1024 * 1024
 MIN_PDF_TEXT_CHARS = 40
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_GEMINI_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+)
+FATAL_AUTH_STATUS_CODES = frozenset({401, 403})
+FALLBACK_STATUS_CODES = frozenset({404, 429})
 FATAL_API_STATUS_CODES = frozenset({401, 403, 404})
 
 LOGGER = logging.getLogger("drive_sorter")
@@ -288,33 +294,90 @@ def _extract_http_status_code(exc: Exception) -> int | None:
     return None
 
 
+def parse_model_list(raw: str | None) -> list[str]:
+    """Parse a comma-separated list of model IDs, preserving order without duplicates."""
+    if not raw:
+        return []
+    result: list[str] = []
+    for item in raw.split(","):
+        cleaned = item.strip()
+        if cleaned and cleaned not in result:
+            result.append(cleaned)
+    return result
+
+
 class GeminiAdapter:
     """Google Gemini API wrapper using google-genai with structured JSON outputs."""
 
-    def __init__(self, api_key: str, model: str = DEFAULT_GEMINI_MODEL) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        model: str = DEFAULT_GEMINI_MODEL,
+        fallback_models: list[str] | tuple[str, ...] | None = None,
+    ) -> None:
         from google import genai
 
+        candidates: list[str] = []
+        for raw_name in [model, *(fallback_models or ())]:
+            cleaned = (raw_name or "").strip()
+            if cleaned and cleaned not in candidates:
+                candidates.append(cleaned)
+        if not candidates:
+            raise ValueError("At least one non-empty Gemini model must be specified")
+
         self._client = genai.Client(api_key=api_key)
-        self._model = model
+        self._models = candidates
+        self._model_index = 0
+        self._model = self._models[0]
+
+    @property
+    def active_model(self) -> str:
+        """Return the model currently active for Gemini API requests."""
+        return self._model
 
     def _generate_content(self, **kwargs: Any) -> Any:
-        try:
-            return self._client.models.generate_content(
-                model=self._model,
-                **kwargs,
-            )
-        except Exception as exc:
-            code = _extract_http_status_code(exc)
-            if code in FATAL_API_STATUS_CODES:
-                raise FatalClassifierError(
-                    f"Gemini API returned HTTP {code} for model '{self._model}' "
-                    "(verify GEMINI_API_KEY and GEMINI_MODEL)"
-                ) from None
-            if code is not None:
-                raise ClassificationError(
-                    f"Gemini API returned HTTP {code} for model '{self._model}'"
-                ) from None
-            raise
+        while True:
+            current_model = self._models[self._model_index]
+            self._model = current_model
+            try:
+                return self._client.models.generate_content(
+                    model=current_model,
+                    **kwargs,
+                )
+            except Exception as exc:
+                code = _extract_http_status_code(exc)
+                if code in FATAL_AUTH_STATUS_CODES:
+                    raise FatalClassifierError(
+                        f"Gemini API returned HTTP {code} for model '{current_model}' "
+                        "(verify GEMINI_API_KEY)"
+                    ) from None
+                if code in FALLBACK_STATUS_CODES:
+                    if self._model_index + 1 < len(self._models):
+                        self._model_index += 1
+                        self._model = self._models[self._model_index]
+                        LOGGER.warning(
+                            "Gemini model '%s' returned HTTP %d; switching to "
+                            "fallback model '%s'",
+                            current_model,
+                            code,
+                            self._model,
+                        )
+                        continue
+                    if code == 429:
+                        exhausted = ", ".join(self._models)
+                        raise FatalClassifierError(
+                            "Gemini API returned HTTP 429; all configured models "
+                            f"exhausted ({exhausted})"
+                        ) from None
+                    raise FatalClassifierError(
+                        f"Gemini API returned HTTP {code} for model '{current_model}' "
+                        "(verify GEMINI_API_KEY and GEMINI_MODEL)"
+                    ) from None
+                if code is not None:
+                    raise ClassificationError(
+                        f"Gemini API returned HTTP {code} for model '{current_model}'"
+                    ) from None
+                raise
 
     def extract_text_from_bytes(
         self, data: bytes, mime_type: str, filename: str
@@ -1006,7 +1069,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--gemini-model",
         default=os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL),
-        help=f"Gemini model ID (default: {DEFAULT_GEMINI_MODEL}).",
+        help=f"Primary Gemini model ID (default: {DEFAULT_GEMINI_MODEL}).",
+    )
+    parser.add_argument(
+        "--gemini-fallback-models",
+        default=os.environ.get(
+            "GEMINI_FALLBACK_MODELS",
+            ",".join(DEFAULT_GEMINI_FALLBACK_MODELS),
+        ),
+        help=(
+            "Comma-separated fallback Gemini model IDs to switch to sequentially on "
+            "HTTP 429/404 (pass '' to disable; defaults to GEMINI_FALLBACK_MODELS env "
+            f"var or '{','.join(DEFAULT_GEMINI_FALLBACK_MODELS)}')."
+        ),
     )
     parser.add_argument(
         "--report-issue-url",
@@ -1069,7 +1144,13 @@ def main(argv: list[str] | None = None) -> int:
 
     drive = GoogleDriveAdapter.from_env(sa_key)
     classifier = (
-        GeminiAdapter(gemini_key, model=args.gemini_model) if gemini_key else None
+        GeminiAdapter(
+            gemini_key,
+            model=args.gemini_model,
+            fallback_models=parse_model_list(args.gemini_fallback_models),
+        )
+        if gemini_key
+        else None
     )
 
     started_at = datetime.now(EASTERN_TZ)

@@ -32,8 +32,11 @@ Operational guide, API usage profile, and known limitations for
 
 - Create an API key in [Google AI Studio](https://aistudio.google.com/)
   (modern keys typically use the `AQ.` prefix).
-- The default model is `gemini-3.8-flash` (`DEFAULT_GEMINI_MODEL`), and can be
-  overridden via `GEMINI_MODEL` or `--gemini-model`.
+- The default primary model is `gemini-3.8-flash` (`DEFAULT_GEMINI_MODEL`),
+  which can be overridden via `GEMINI_MODEL` or `--gemini-model`.
+- An ordered fallback list can be configured via `GEMINI_FALLBACK_MODELS` or
+  `--gemini-fallback-models` (defaulting to
+  `gemini-3.6-flash,gemini-3.5-flash-lite`; pass `""` to disable fallback).
 - Legacy models such as `gemini-2.5-flash` are deprecated and return `HTTP 404`
   on new projects/keys.
 
@@ -79,20 +82,31 @@ moved in Google Drive, while errored or unreached files stay untouched in
 
 Check live per-project quotas in
 [Google AI Studio Rate Limits](https://aistudio.google.com/rate-limit). Quotas
-apply per Google Cloud / AI Studio project rather than per API key.
+(RPM, TPM, and daily RPD resetting around midnight PT) are tracked **per
+model** on your Google Cloud / AI Studio project rather than per API key.
 
-- **Free Tier vs. Paid Tier 1:** Free Tier projects typically enforce tight
-  limits on `gemini-3.8-flash` (both RPM and daily RPD caps, often ~15–20 RPD).
-  Once exhausted, requests return `HTTP 429 Too Many Requests`. Enabling billing
-  (Paid Tier 1) raises RPM/RPD limits substantially.
-- **`HTTP 401` / `403` / `404` (`FatalClassifierError`):** Treated as
-  unrecoverable configuration errors (bad key, missing permission, or retired
-  model). `process_files()` aborts immediately on the first failing file.
-- **`HTTP 429` (quota exhausted) & `HTTP 503` (transient overload):** Treated as
-  per-file `ClassificationError` failures; the file stays in `SOURCE_FOLDER_ID`
-  for retry on the next run while remaining files continue being attempted.
-  *(Note: `gdrive_sorter` does not currently implement exponential backoff or
-  early abort on consecutive `429`s.)*
+- **Free Tier vs. Paid Tier 1 & privacy:** Free Tier projects typically enforce
+  tight per-model limits (often ~15–20 RPD on `gemini-3.8-flash`). Note also
+  that Free Tier terms allow Google to use submitted prompts/documents to
+  improve its products; linking a billing account (**Paid Tier 1**) removes that
+  training data usage and unlocks substantially higher RPM/RPD limits.
+- **Automatic model fallback (`HTTP 429` / `HTTP 404`):** When the active
+  model returns `HTTP 429` (quota exhausted) or `HTTP 404` (unavailable/retired
+  model), `GeminiAdapter` automatically switches to the next model in
+  `GEMINI_FALLBACK_MODELS` (by default `gemini-3.8-flash` -> `gemini-3.6-flash`
+  -> `gemini-3.5-flash-lite`) and retries the request immediately. The switch
+  remains sticky for the rest of the run so already-exhausted models are not
+  retried.
+- **Fatal exhaustion & auth abort (`FatalClassifierError`):**
+  - `HTTP 401` / `403` aborts immediately on the primary model without trying
+    fallbacks.
+  - Once **all** configured models hit `HTTP 429` (or `HTTP 404` on the final
+    model), `process_files()` aborts early (`FatalClassifierError`), keeping
+    previously moved files relocated and leaving unreached files in
+    `SOURCE_FOLDER_ID` for the next run.
+- **`HTTP 503` (transient server overload):** Treated as a per-file
+  `ClassificationError`; that file stays in `SOURCE_FOLDER_ID` for retry on the
+  next run while remaining files continue processing.
 
 ### Google Drive API Quotas
 
