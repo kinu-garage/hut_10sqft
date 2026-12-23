@@ -10,14 +10,18 @@ default) for OCR and rule classification.
 
 Key points:
 
-- Each file makes **1–3 Gemini calls** (1–2 for text documents, 2–3 for scanned
-  PDFs/images), and files are moved in Drive **immediately after screening**
-  before advancing to the next file.
+- Gemini call counts depend on your configured rule chain (0 calls for text
+  documents with `text_match`-only rules; up to 1 call per evaluated LLM rule,
+  plus 1 OCR call for scanned PDFs/images — roughly **1–3 calls per file** for
+  the example rule chain). When a destination applies (a matched rule or
+  `UNMATCHED_FOLDER_ID`), each file is moved in Drive **immediately after
+  screening** before advancing to the next file.
 - Gemini Free Tier quotas are tracked per model with tight RPM/RPD limits. On
   `HTTP 429`/`404`, `gdrive-sorter` automatically switches to the next model in
   `GEMINI_FALLBACK_MODELS` / `--gemini-fallback-models` (default:
-  `gemini-3.6-flash,gemini-3.5-flash-lite`) and aborts cleanly once all models
-  are exhausted (`HTTP 401`/`403` aborts immediately).
+  `gemini-3.6-flash,gemini-3.5-flash-lite`) and aborts cleanly once the final
+  configured model also fails with `HTTP 429` or `HTTP 404` (`HTTP 401`/`403`
+  aborts immediately).
 - Free Tier prompts/documents may be used by Google for product improvement;
   enabling Paid Tier 1 billing opts out of training usage and raises limits.
 - Use `--max-files` to bound large backlogs and `--unmatched-folder-id`

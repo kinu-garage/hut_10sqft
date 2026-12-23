@@ -178,26 +178,36 @@ folder-tobe-scanned (SOURCE_FOLDER_ID)
 
 ### Gemini API Calls per File
 
-Depending on the configured rule chain and file format, each file typically
-triggers **1 to 3 Gemini requests**:
+Actual Gemini call counts depend on your configured rule chain (for example, a
+text document evaluated only against `text_match` rules makes **0** Gemini
+calls, whereas reaching *K* `llm_classifier` / unmatched `hybrid_match` rules
+makes up to *K* calls, plus 1 OCR call for scanned PDFs or images).
 
-- **Text PDF / Google Doc / plain text:** 1–2 calls (`llm_classifier` rules,
-  plus any `hybrid_match` fallback if earlier rules/regexes did not match).
+As an estimate for the example rule chain (`gdrive_sorter.rules.example.yaml`,
+which defines one `llm_classifier` rule and one `hybrid_match` rule):
+
+- **Text PDF / Google Doc / plain text:** ~1–2 calls (`llm_classifier`, plus
+  `hybrid_match` LLM fallback if earlier rules/regexes did not match).
 - **Scanned PDF (`< 40` non-whitespace chars extracted by `pypdf`) or image:**
-  2–3 calls (multimodal OCR extraction via `extract_text_from_bytes`, followed
+  ~2–3 calls (multimodal OCR extraction via `extract_text_from_bytes`, followed
   by rule classification).
 
-For a backlog of *N* incoming files, expect roughly *1.5N* to *2.5N* Gemini
-requests (for example, ~300 files can require 400–800 requests).
+Under that example rule chain, a backlog of *N* incoming files typically uses
+roughly *1.5N* to *2.5N* Gemini requests (e.g., ~300 files can require 400–800
+requests); adjust `--max-files` upward or downward if your config has fewer or
+more LLM-backed rules.
 
 ### Immediate Per-File Relocation
 
-Inside `process_files()`, each file is processed sequentially and relocated
-(`drive.move_file(...)`) **immediately after it finishes screening**, before
-moving on to the next file (when `--dry-run` is disabled). If a run is
-interrupted midway or hits rate limits, all files already screened remain
-moved in Google Drive, while errored or unreached files stay untouched in
-`SOURCE_FOLDER_ID`.
+Inside `process_files()`, each file is processed sequentially and, when a
+destination applies (a matched rule, or `UNMATCHED_FOLDER_ID` for a cleanly
+screened unmatched file), relocated (`drive.move_file(...)`) **immediately
+after screening finishes**, before moving on to the next file (when
+`--dry-run` is disabled). If a run is interrupted midway or hits rate limits,
+only files routed before the interruption have moved in Google Drive; cleanly
+screened unmatched files remain in `SOURCE_FOLDER_ID` whenever no unmatched
+folder is configured (regardless of interruption), and errored or unreached
+files stay untouched in `SOURCE_FOLDER_ID`.
 
 ## API Quotas, Rate Limits & Error Handling
 
@@ -223,10 +233,11 @@ model** on your Google Cloud / AI Studio project rather than per API key.
 - **Fatal exhaustion & auth abort (`FatalClassifierError`):**
   - `HTTP 401` / `403` aborts immediately on the primary model without trying
     fallbacks.
-  - Once **all** configured models hit `HTTP 429` (or `HTTP 404` on the final
-    model), `process_files()` aborts early (`FatalClassifierError`), keeping
-    previously moved files relocated and leaving unreached files in
-    `SOURCE_FOLDER_ID` for the next run.
+  - Once the final configured model returns `HTTP 429` or `HTTP 404` after
+    earlier models returned either `HTTP 404` or `HTTP 429`, `process_files()`
+    aborts early (`FatalClassifierError`), keeping previously routed files
+    relocated and leaving errored or unreached files in `SOURCE_FOLDER_ID`
+    for the next run.
 - **`HTTP 503` (transient server overload):** Treated as a per-file
   `ClassificationError`; that file stays in `SOURCE_FOLDER_ID` for retry on the
   next run while remaining files continue processing.
