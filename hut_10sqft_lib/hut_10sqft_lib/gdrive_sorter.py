@@ -23,10 +23,12 @@ from datetime import datetime
 import io
 import json
 import logging
+import math
 import os
 import re
 import sys
-from typing import Any, Iterator, Protocol
+import time
+from typing import Any, Callable, Iterator, NoReturn, Protocol, Sequence
 import urllib.error
 import urllib.request
 import warnings
@@ -36,13 +38,27 @@ import yaml
 
 EASTERN_TZ = ZoneInfo("America/New_York")
 FOLDER_MIME = "application/vnd.google-apps.folder"
+SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
+IGNORED_MIMES = frozenset({FOLDER_MIME, SHORTCUT_MIME})
 GDOC_MIME = "application/vnd.google-apps.document"
 GSHEET_MIME = "application/vnd.google-apps.spreadsheet"
 PDF_MIME = "application/pdf"
 IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp"}
+SUPPORTED_TEXT_MIMES = frozenset({"application/json", "application/csv"})
 MAX_MULTIMODAL_BYTES = 15 * 1024 * 1024
 MIN_PDF_TEXT_CHARS = 40
-DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_GEMINI_MODELS: tuple[str, ...] = (
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+)
+DEFAULT_GEMINI_TIMEOUT_SEC = 90.0
+DEFAULT_GEMINI_TRANSIENT_RETRIES = 2
+DEFAULT_GEMINI_RETRY_BACKOFF_SEC = 2.0
+DEFAULT_GEMINI_REQUEST_INTERVAL_SEC = 1.0
+FATAL_AUTH_STATUS_CODES = frozenset({401, 403})
+FALLBACK_STATUS_CODES = frozenset({404, 429})
+TRANSIENT_STATUS_CODES = frozenset({503})
 FATAL_API_STATUS_CODES = frozenset({401, 403, 404})
 
 LOGGER = logging.getLogger("drive_sorter")
@@ -117,6 +133,15 @@ class Rule:
     target_folder_name: str = ""
 
 
+@dataclass(frozen=True)
+class ExtractedContent:
+    """Result of extracting content from a Drive file."""
+
+    text: str
+    raw_bytes: bytes | None = None
+    unexamined_reason: str = ""
+
+
 @dataclass
 class MatchDecision:
     """Outcome of evaluating a single Drive file against the ordered rules."""
@@ -164,7 +189,8 @@ class GoogleDriveAdapter:
         page_token: str | None = None
         query = (
             f"'{folder_id}' in parents and trashed = false "
-            f"and mimeType != '{FOLDER_MIME}'"
+            f"and mimeType != '{FOLDER_MIME}' "
+            f"and mimeType != '{SHORTCUT_MIME}'"
         )
         while True:
             resp = (
@@ -288,33 +314,189 @@ def _extract_http_status_code(exc: Exception) -> int | None:
     return None
 
 
+def parse_model_list(raw: str | None) -> list[str]:
+    """Parse a comma-separated list of model IDs, preserving order without duplicates."""
+    if not raw:
+        return []
+    result: list[str] = []
+    for item in raw.split(","):
+        cleaned = item.strip()
+        if cleaned and cleaned not in result:
+            result.append(cleaned)
+    return result
+
+
+def _validate_gemini_options(
+    timeout_seconds: float | None,
+    max_transient_retries: int,
+    retry_backoff_seconds: float,
+    request_interval_seconds: float,
+) -> None:
+    """Validate numeric GeminiAdapter options, rejecting non-finite floats."""
+    if timeout_seconds is not None and (
+        not math.isfinite(timeout_seconds) or timeout_seconds <= 0
+    ):
+        raise ValueError("timeout_seconds must be a finite number > 0 or None")
+    if max_transient_retries < 0:
+        raise ValueError("max_transient_retries must be >= 0")
+    if not math.isfinite(retry_backoff_seconds) or retry_backoff_seconds < 0:
+        raise ValueError("retry_backoff_seconds must be a finite number >= 0")
+    if not math.isfinite(request_interval_seconds) or request_interval_seconds < 0:
+        raise ValueError("request_interval_seconds must be a finite number >= 0")
+
+
 class GeminiAdapter:
     """Google Gemini API wrapper using google-genai with structured JSON outputs."""
 
-    def __init__(self, api_key: str, model: str = DEFAULT_GEMINI_MODEL) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        models: Sequence[str] | str = DEFAULT_GEMINI_MODELS,
+        *,
+        timeout_seconds: float | None = DEFAULT_GEMINI_TIMEOUT_SEC,
+        max_transient_retries: int = DEFAULT_GEMINI_TRANSIENT_RETRIES,
+        retry_backoff_seconds: float = DEFAULT_GEMINI_RETRY_BACKOFF_SEC,
+        request_interval_seconds: float = DEFAULT_GEMINI_REQUEST_INTERVAL_SEC,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
         from google import genai
 
-        self._client = genai.Client(api_key=api_key)
-        self._model = model
+        if isinstance(models, str):
+            candidates = parse_model_list(models)
+        else:
+            candidates = []
+            for raw_name in models:
+                cleaned = (raw_name or "").strip()
+                if cleaned and cleaned not in candidates:
+                    candidates.append(cleaned)
+        if not candidates:
+            raise ValueError("At least one non-empty Gemini model must be specified")
+        _validate_gemini_options(
+            timeout_seconds,
+            max_transient_retries,
+            retry_backoff_seconds,
+            request_interval_seconds,
+        )
+
+        client_kwargs: dict[str, Any] = {"api_key": api_key}
+        if timeout_seconds is not None:
+            from google.genai import types
+
+            client_kwargs["http_options"] = types.HttpOptions(
+                timeout=int(round(timeout_seconds * 1000))
+            )
+        self._client = genai.Client(**client_kwargs)
+        self._models = candidates
+        self._model_index = 0
+        self._model = self._models[0]
+        self._max_transient_retries = max_transient_retries
+        self._retry_backoff_seconds = retry_backoff_seconds
+        self._request_interval_seconds = request_interval_seconds
+        self._sleep = sleep_fn
+        self._last_request_monotonic: float | None = None
+
+    @property
+    def active_model(self) -> str:
+        """Return the model currently active for Gemini API requests."""
+        return self._model
+
+    def _pace_request(self) -> None:
+        if (
+            self._request_interval_seconds > 0
+            and self._last_request_monotonic is not None
+        ):
+            elapsed = time.monotonic() - self._last_request_monotonic
+            remaining = self._request_interval_seconds - elapsed
+            if remaining > 0:
+                self._sleep(remaining)
+        self._last_request_monotonic = time.monotonic()
+
+    def _try_switch_fallback(self, current_model: str, code: int) -> bool:
+        if self._model_index + 1 >= len(self._models):
+            return False
+        self._model_index += 1
+        self._model = self._models[self._model_index]
+        LOGGER.warning(
+            "Gemini model '%s' returned HTTP %d; switching to fallback model '%s'",
+            current_model,
+            code,
+            self._model,
+        )
+        return True
+
+    def _raise_exhausted_fallback_error(
+        self, current_model: str, code: int
+    ) -> NoReturn:
+        if code == 429:
+            exhausted = ", ".join(self._models)
+            raise FatalClassifierError(
+                "Gemini API returned HTTP 429; all configured models "
+                f"exhausted ({exhausted})"
+            ) from None
+        raise FatalClassifierError(
+            f"Gemini API returned HTTP {code} for model '{current_model}' "
+            "(verify GEMINI_API_KEY and GEMINI_MODELS)"
+        ) from None
+
+    def _handle_api_error(
+        self,
+        exc: Exception,
+        current_model: str,
+        transient_attempt: int,
+    ) -> int:
+        """Handle an exception from generate_content; return next transient_attempt or raise."""
+        code = _extract_http_status_code(exc)
+        if code in FATAL_AUTH_STATUS_CODES:
+            raise FatalClassifierError(
+                f"Gemini API returned HTTP {code} for model '{current_model}' "
+                "(verify GEMINI_API_KEY)"
+            ) from None
+        if code in FALLBACK_STATUS_CODES:
+            if self._try_switch_fallback(current_model, code):
+                return 0
+            self._raise_exhausted_fallback_error(current_model, code)
+        if code in TRANSIENT_STATUS_CODES:
+            if transient_attempt < self._max_transient_retries:
+                delay = self._retry_backoff_seconds * (2**transient_attempt)
+                next_attempt = transient_attempt + 1
+                LOGGER.warning(
+                    "Gemini model '%s' returned HTTP %d (attempt %d/%d); "
+                    "retrying in %.1fs",
+                    current_model,
+                    code,
+                    next_attempt,
+                    self._max_transient_retries,
+                    delay,
+                )
+                if delay > 0:
+                    self._sleep(delay)
+                return next_attempt
+            if self._try_switch_fallback(current_model, code):
+                return 0
+            raise ClassificationError(
+                f"Gemini API returned HTTP {code} for model '{current_model}'"
+            ) from None
+        if code is not None:
+            raise ClassificationError(
+                f"Gemini API returned HTTP {code} for model '{current_model}'"
+            ) from None
+        raise exc
 
     def _generate_content(self, **kwargs: Any) -> Any:
-        try:
-            return self._client.models.generate_content(
-                model=self._model,
-                **kwargs,
-            )
-        except Exception as exc:
-            code = _extract_http_status_code(exc)
-            if code in FATAL_API_STATUS_CODES:
-                raise FatalClassifierError(
-                    f"Gemini API returned HTTP {code} for model '{self._model}' "
-                    "(verify GEMINI_API_KEY and GEMINI_MODEL)"
-                ) from None
-            if code is not None:
-                raise ClassificationError(
-                    f"Gemini API returned HTTP {code} for model '{self._model}'"
-                ) from None
-            raise
+        transient_attempt = 0
+        while True:
+            current_model = self._models[self._model_index]
+            self._model = current_model
+            try:
+                self._pace_request()
+                return self._client.models.generate_content(
+                    model=current_model,
+                    **kwargs,
+                )
+            except Exception as exc:
+                transient_attempt = self._handle_api_error(
+                    exc, current_model, transient_attempt
+                )
 
     def extract_text_from_bytes(
         self, data: bytes, mime_type: str, filename: str
@@ -524,47 +706,124 @@ def extract_pdf_text(data: bytes) -> str:
         raise ContentExtractionError("PDF text extraction failed") from None
 
 
+def is_supported_mime_type(mime_type: str) -> bool:
+    """Return True if extract_file_content examines content for this MIME type."""
+    return (
+        mime_type in {GDOC_MIME, GSHEET_MIME, PDF_MIME}
+        or mime_type in IMAGE_MIMES
+        or mime_type.startswith("text/")
+        or mime_type in SUPPORTED_TEXT_MIMES
+    )
+
+
+def _extract_pdf_content(
+    drive: DriveClient,
+    classifier: ClassifierClient | None,
+    file_id: str,
+    filename: str,
+) -> ExtractedContent:
+    """Extract text from a PDF, falling back to OCR when content is sparse."""
+    raw_bytes = drive.download_bytes(file_id)
+    text = extract_pdf_text(raw_bytes)
+    if len("".join(text.split())) >= MIN_PDF_TEXT_CHARS:
+        return ExtractedContent(text=text, raw_bytes=raw_bytes)
+
+    if classifier is None:
+        reason = (
+            ""
+            if text.strip()
+            else "scanned/image-only PDF requires Gemini OCR (content not examined)"
+        )
+        return ExtractedContent(
+            text=text, raw_bytes=raw_bytes, unexamined_reason=reason
+        )
+    if not raw_bytes:
+        reason = "" if text.strip() else "empty PDF (content not examined)"
+        return ExtractedContent(
+            text=text, raw_bytes=raw_bytes, unexamined_reason=reason
+        )
+    if len(raw_bytes) > MAX_MULTIMODAL_BYTES:
+        reason = (
+            ""
+            if text.strip()
+            else "PDF exceeds multimodal size limit for OCR (content not examined)"
+        )
+        return ExtractedContent(
+            text=text, raw_bytes=raw_bytes, unexamined_reason=reason
+        )
+
+    ocr_text = classifier.extract_text_from_bytes(raw_bytes, PDF_MIME, filename)
+    if ocr_text:
+        text = ocr_text
+    return ExtractedContent(text=text, raw_bytes=raw_bytes)
+
+
+def _extract_image_content(
+    drive: DriveClient,
+    classifier: ClassifierClient | None,
+    file_id: str,
+    filename: str,
+    mime_type: str,
+) -> ExtractedContent:
+    """Extract text from an image via Gemini OCR when available and within size limits."""
+    raw_bytes = drive.download_bytes(file_id)
+    if classifier is None:
+        return ExtractedContent(
+            text="",
+            raw_bytes=raw_bytes,
+            unexamined_reason=(
+                f"image '{mime_type}' requires Gemini OCR (content not examined)"
+            ),
+        )
+    if not raw_bytes:
+        return ExtractedContent(
+            text="",
+            raw_bytes=raw_bytes,
+            unexamined_reason=f"empty image '{mime_type}' (content not examined)",
+        )
+    if len(raw_bytes) > MAX_MULTIMODAL_BYTES:
+        return ExtractedContent(
+            text="",
+            raw_bytes=raw_bytes,
+            unexamined_reason=(
+                f"image '{mime_type}' exceeds multimodal size limit "
+                "(content not examined)"
+            ),
+        )
+    text = classifier.extract_text_from_bytes(raw_bytes, mime_type, filename)
+    return ExtractedContent(text=text, raw_bytes=raw_bytes)
+
+
 def extract_file_content(
     drive: DriveClient,
     classifier: ClassifierClient | None,
     file_meta: dict[str, Any],
-) -> tuple[str, bytes | None]:
-    """Return (extracted_text, optional_raw_bytes_for_multimodal)."""
+) -> ExtractedContent:
+    """Extract text and optional raw bytes, flagging when content was not examined."""
     file_id = file_meta["id"]
     filename = file_meta.get("name", "")
     mime_type = file_meta.get("mimeType", "")
 
     if mime_type == GDOC_MIME:
-        return drive.export_text(file_id, "text/plain"), None
+        return ExtractedContent(text=drive.export_text(file_id, "text/plain"))
     if mime_type == GSHEET_MIME:
-        return drive.export_text(file_id, "text/csv"), None
-
+        return ExtractedContent(text=drive.export_text(file_id, "text/csv"))
     if mime_type == PDF_MIME:
-        raw_bytes = drive.download_bytes(file_id)
-        text = extract_pdf_text(raw_bytes)
-        if len("".join(text.split())) < MIN_PDF_TEXT_CHARS and classifier is not None:
-            ocr_text = classifier.extract_text_from_bytes(raw_bytes, PDF_MIME, filename)
-            if ocr_text:
-                text = ocr_text
-        return text, raw_bytes
-
+        return _extract_pdf_content(drive, classifier, file_id, filename)
     if mime_type in IMAGE_MIMES:
+        return _extract_image_content(drive, classifier, file_id, filename, mime_type)
+    if mime_type.startswith("text/") or mime_type in SUPPORTED_TEXT_MIMES:
         raw_bytes = drive.download_bytes(file_id)
-        text = (
-            classifier.extract_text_from_bytes(raw_bytes, mime_type, filename)
-            if classifier is not None
-            else ""
-        )
-        return text, raw_bytes
+        return ExtractedContent(text=raw_bytes.decode("utf-8", errors="replace"))
 
-    if mime_type.startswith("text/") or mime_type in {
-        "application/json",
-        "application/csv",
-    }:
-        raw_bytes = drive.download_bytes(file_id)
-        return raw_bytes.decode("utf-8", errors="replace"), None
-
-    return "", None
+    return ExtractedContent(
+        text="",
+        raw_bytes=None,
+        unexamined_reason=(
+            f"unsupported MIME type '{mime_type or 'unknown'}' "
+            "(content not examined)"
+        ),
+    )
 
 
 def deterministic_text_match(rule: Rule, filename: str, text: str) -> str | None:
@@ -697,6 +956,49 @@ def _match_first_rule(
     return None, ""
 
 
+def _apply_folder_route(
+    drive: DriveClient,
+    *,
+    decision: MatchDecision,
+    file_meta: dict[str, Any],
+    source_folder_id: str,
+    dest_id: str,
+    dest_name: str,
+    dest_url: str,
+    reason: str,
+    route_tag: str,
+    dry_run: bool,
+) -> None:
+    """Record destination metadata on decision and execute or log the Drive move."""
+    decision.destination_folder_id = dest_id
+    decision.destination_folder_name = dest_name
+    decision.destination_folder_url = dest_url
+    decision.reason = reason
+
+    if dry_run:
+        LOGGER.info(
+            "DRY-RUN MOVE | file='%s' (%s) | %s | dest='%s' (%s)",
+            decision.filename,
+            decision.file_id,
+            route_tag,
+            dest_name,
+            dest_id,
+        )
+        return
+
+    parents = file_meta.get("parents") or [source_folder_id]
+    drive.move_file(decision.file_id, dest_id, parents)
+    decision.moved = True
+    LOGGER.info(
+        "MOVED | file='%s' (%s) | %s | dest='%s' (%s)",
+        decision.filename,
+        decision.file_id,
+        route_tag,
+        dest_name,
+        dest_id,
+    )
+
+
 def process_files(
     *,
     drive: DriveClient,
@@ -706,12 +1008,25 @@ def process_files(
     tax_year: str,
     dry_run: bool,
     max_files: int | None = None,
+    unmatched_folder_id: str | None = None,
 ) -> list[MatchDecision]:
     """List files in source_folder_id, evaluate priority-ordered rules, and route."""
     if max_files is not None and max_files < 1:
         raise ValueError("max_files must be >= 1")
+    normalized_unmatched_id = (unmatched_folder_id or "").strip()
+    if normalized_unmatched_id and normalized_unmatched_id == source_folder_id:
+        raise ValueError("unmatched_folder_id must differ from source_folder_id")
 
     files = drive.list_files(source_folder_id)
+    filtered_files = [f for f in files if f.get("mimeType") not in IGNORED_MIMES]
+    ignored_count = len(files) - len(filtered_files)
+    if ignored_count:
+        LOGGER.info(
+            "Ignoring %d folder/shortcut item(s) in source folder %s",
+            ignored_count,
+            source_folder_id,
+        )
+    files = filtered_files
     LOGGER.info("Found %d file(s) in source folder %s", len(files), source_folder_id)
     if max_files is not None and len(files) > max_files:
         LOGGER.info(
@@ -730,21 +1045,51 @@ def process_files(
         decision = MatchDecision(file_id=file_id, filename=filename, file_url=file_url)
 
         try:
-            text, raw_bytes = extract_file_content(drive, classifier, file_meta)
+            extracted = extract_file_content(drive, classifier, file_meta)
             matched_rule, reason = _match_first_rule(
                 rules,
                 filename=filename,
-                text=text,
-                raw_bytes=raw_bytes,
+                text=extracted.text,
+                raw_bytes=extracted.raw_bytes,
                 mime_type=mime_type,
                 classifier=classifier,
             )
 
             if matched_rule is None:
-                LOGGER.info(
-                    "SKIPPED | file='%s' (%s) | no rule matched", filename, file_id
+                if extracted.unexamined_reason:
+                    LOGGER.info(
+                        "SKIPPED | file='%s' (%s) | %s",
+                        filename,
+                        file_id,
+                        extracted.unexamined_reason,
+                    )
+                    decision.reason = extracted.unexamined_reason
+                    decisions.append(decision)
+                    continue
+
+                if not normalized_unmatched_id:
+                    LOGGER.info(
+                        "SKIPPED | file='%s' (%s) | no rule matched", filename, file_id
+                    )
+                    decision.reason = "no rule matched"
+                    decisions.append(decision)
+                    continue
+
+                unmatched_meta = drive.get_folder_metadata(normalized_unmatched_id)
+                _apply_folder_route(
+                    drive,
+                    decision=decision,
+                    file_meta=file_meta,
+                    source_folder_id=source_folder_id,
+                    dest_id=normalized_unmatched_id,
+                    dest_name=unmatched_meta.get("name", normalized_unmatched_id),
+                    dest_url=drive_link_for_folder(
+                        normalized_unmatched_id, unmatched_meta.get("webViewLink")
+                    ),
+                    reason="no rule matched",
+                    route_tag="unmatched",
+                    dry_run=dry_run,
                 )
-                decision.reason = "no rule matched"
                 decisions.append(decision)
                 continue
 
@@ -752,32 +1097,18 @@ def process_files(
                 drive, matched_rule, tax_year=tax_year, dry_run=dry_run
             )
             decision.matched_rule = matched_rule
-            decision.destination_folder_id = dest_id
-            decision.destination_folder_name = dest_name
-            decision.destination_folder_url = dest_url
-            decision.reason = reason
-
-            if dry_run:
-                LOGGER.info(
-                    "DRY-RUN MOVE | file='%s' (%s) | rule=%s | dest='%s' (%s)",
-                    filename,
-                    file_id,
-                    matched_rule.rule_id,
-                    dest_name,
-                    dest_id,
-                )
-            else:
-                parents = file_meta.get("parents") or [source_folder_id]
-                drive.move_file(file_id, dest_id, parents)
-                decision.moved = True
-                LOGGER.info(
-                    "MOVED | file='%s' (%s) | rule=%s | dest='%s' (%s)",
-                    filename,
-                    file_id,
-                    matched_rule.rule_id,
-                    dest_name,
-                    dest_id,
-                )
+            _apply_folder_route(
+                drive,
+                decision=decision,
+                file_meta=file_meta,
+                source_folder_id=source_folder_id,
+                dest_id=dest_id,
+                dest_name=dest_name,
+                dest_url=dest_url,
+                reason=reason,
+                route_tag=f"rule={matched_rule.rule_id}",
+                dry_run=dry_run,
+            )
         except FatalClassifierError as exc:
             decision.error = _sanitize_error(exc)
             LOGGER.error(
@@ -865,7 +1196,15 @@ def format_report_markdown(
                 f"[{d.destination_folder_name}]({d.destination_folder_url}))"
             )
         for d in skipped_items:
-            lines.append(f"- [{d.filename}]({d.file_url})  (skipped: unmatched)")
+            if d.destination_folder_id:
+                lines.append(
+                    f"- [{d.filename}]({d.file_url})  (unmatched -> "
+                    f"[{d.destination_folder_name}]({d.destination_folder_url}))"
+                )
+            elif d.reason and d.reason != "no rule matched":
+                lines.append(f"- [{d.filename}]({d.file_url})  (skipped: {d.reason})")
+            else:
+                lines.append(f"- [{d.filename}]({d.file_url})  (skipped: unmatched)")
         for d in error_items:
             lines.append(f"- [{d.filename}]({d.file_url})  (error: {d.error})")
 
@@ -923,6 +1262,36 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+def _positive_float(value: str) -> float:
+    """Parse a strictly positive finite float CLI argument."""
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"expected a positive number, got '{value}'"
+        ) from exc
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise argparse.ArgumentTypeError(
+            f"expected a finite positive number (> 0), got '{value}'"
+        )
+    return parsed
+
+
+def _non_negative_float(value: str) -> float:
+    """Parse a non-negative finite float CLI argument."""
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"expected a non-negative number, got '{value}'"
+        ) from exc
+    if not math.isfinite(parsed) or parsed < 0:
+        raise argparse.ArgumentTypeError(
+            f"expected a finite non-negative number (>= 0), got '{value}'"
+        )
+    return parsed
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Sort files in a Google Drive folder using priority rules and Gemini."
@@ -945,10 +1314,46 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "(defaults to current ET year)."
         ),
     )
+    default_models_csv = ",".join(DEFAULT_GEMINI_MODELS)
     parser.add_argument(
-        "--gemini-model",
-        default=os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL),
-        help=f"Gemini model ID (default: {DEFAULT_GEMINI_MODEL}).",
+        "--gemini-models",
+        default=os.environ.get("GEMINI_MODELS", default_models_csv),
+        help=(
+            "Ordered comma-separated Gemini model IDs (1st is primary; subsequent "
+            "entries are fallbacks on HTTP 429/404 or persistent 503; defaults to "
+            f"GEMINI_MODELS env var or '{default_models_csv}')."
+        ),
+    )
+    raw_timeout = os.environ.get("GEMINI_TIMEOUT_SEC")
+    default_timeout = (
+        raw_timeout.strip()
+        if raw_timeout is not None and raw_timeout.strip() != ""
+        else DEFAULT_GEMINI_TIMEOUT_SEC
+    )
+    parser.add_argument(
+        "--gemini-timeout",
+        type=_positive_float,
+        default=default_timeout,
+        help=(
+            "Per-request Gemini HTTP timeout in seconds (defaults to "
+            f"GEMINI_TIMEOUT_SEC env var or {DEFAULT_GEMINI_TIMEOUT_SEC})."
+        ),
+    )
+    raw_interval = os.environ.get("GEMINI_REQUEST_INTERVAL_SEC")
+    default_interval = (
+        raw_interval.strip()
+        if raw_interval is not None and raw_interval.strip() != ""
+        else DEFAULT_GEMINI_REQUEST_INTERVAL_SEC
+    )
+    parser.add_argument(
+        "--gemini-request-interval",
+        type=_non_negative_float,
+        default=default_interval,
+        help=(
+            "Minimum seconds between consecutive Gemini requests (defaults to "
+            "GEMINI_REQUEST_INTERVAL_SEC env var or "
+            f"{DEFAULT_GEMINI_REQUEST_INTERVAL_SEC}; pass 0 to disable)."
+        ),
     )
     parser.add_argument(
         "--report-issue-url",
@@ -971,6 +1376,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional maximum number of files to process in a single run.",
     )
+    parser.add_argument(
+        "--unmatched-folder-id",
+        default=os.environ.get("UNMATCHED_FOLDER_ID", ""),
+        help=(
+            "Optional Google Drive folder ID where successfully screened files "
+            "matching no rule are moved (defaults to UNMATCHED_FOLDER_ID env var)."
+        ),
+    )
     return parser
 
 
@@ -980,6 +1393,13 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s [%(levelname)s] %(message)s",
         datefmt="%Y-%m-%dT%H:%M:%S%z",
     )
+    if os.environ.get("GEMINI_MODEL", "").strip() and not os.environ.get(
+        "GEMINI_MODELS", ""
+    ).strip():
+        LOGGER.warning(
+            "GEMINI_MODEL is no longer supported and is ignored; set GEMINI_MODELS "
+            "(or pass --gemini-models) instead."
+        )
     args = build_arg_parser().parse_args(argv)
 
     source_folder_id = args.source_folder_id.strip()
@@ -1001,9 +1421,23 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    gemini_models = parse_model_list(args.gemini_models)
+    if gemini_key and not gemini_models:
+        LOGGER.error(
+            "GEMINI_MODELS (or --gemini-models) must contain at least one model ID."
+        )
+        return 2
+
     drive = GoogleDriveAdapter.from_env(sa_key)
     classifier = (
-        GeminiAdapter(gemini_key, model=args.gemini_model) if gemini_key else None
+        GeminiAdapter(
+            gemini_key,
+            models=gemini_models,
+            timeout_seconds=args.gemini_timeout,
+            request_interval_seconds=args.gemini_request_interval,
+        )
+        if gemini_key
+        else None
     )
 
     started_at = datetime.now(EASTERN_TZ)
@@ -1017,6 +1451,7 @@ def main(argv: list[str] | None = None) -> int:
         tax_year=tax_year,
         dry_run=args.dry_run,
         max_files=args.max_files,
+        unmatched_folder_id=args.unmatched_folder_id.strip() or None,
     )
     ended_at = datetime.now(EASTERN_TZ)
 

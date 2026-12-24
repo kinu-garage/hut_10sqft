@@ -18,6 +18,11 @@ Initial setup for OS
 
 See `hut_10sqft package's doc <./hut_10sqft/doc/index.md>`_.
 
+Automated Google Drive File Sorter
+----------------------------------
+
+See `Google Cloud & Gemini usage for gdrive_sorter <./hut_10sqft_lib/doc/gdrive_sorter.md>`_.
+
 Run Python's tests
 ------------------
 
