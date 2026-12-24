@@ -23,6 +23,7 @@ from datetime import datetime
 import io
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -130,6 +131,15 @@ class Rule:
     regex_patterns: list[str] = field(default_factory=list)
     subfolder_mode: str = "none"  # "none" | "current_year"
     target_folder_name: str = ""
+
+
+@dataclass(frozen=True)
+class ExtractedContent:
+    """Result of extracting content from a Drive file."""
+
+    text: str
+    raw_bytes: bytes | None = None
+    unexamined_reason: str = ""
 
 
 @dataclass
@@ -316,6 +326,25 @@ def parse_model_list(raw: str | None) -> list[str]:
     return result
 
 
+def _validate_gemini_options(
+    timeout_seconds: float | None,
+    max_transient_retries: int,
+    retry_backoff_seconds: float,
+    request_interval_seconds: float,
+) -> None:
+    """Validate numeric GeminiAdapter options, rejecting non-finite floats."""
+    if timeout_seconds is not None and (
+        not math.isfinite(timeout_seconds) or timeout_seconds <= 0
+    ):
+        raise ValueError("timeout_seconds must be a finite number > 0 or None")
+    if max_transient_retries < 0:
+        raise ValueError("max_transient_retries must be >= 0")
+    if not math.isfinite(retry_backoff_seconds) or retry_backoff_seconds < 0:
+        raise ValueError("retry_backoff_seconds must be a finite number >= 0")
+    if not math.isfinite(request_interval_seconds) or request_interval_seconds < 0:
+        raise ValueError("request_interval_seconds must be a finite number >= 0")
+
+
 class GeminiAdapter:
     """Google Gemini API wrapper using google-genai with structured JSON outputs."""
 
@@ -342,14 +371,12 @@ class GeminiAdapter:
                     candidates.append(cleaned)
         if not candidates:
             raise ValueError("At least one non-empty Gemini model must be specified")
-        if timeout_seconds is not None and timeout_seconds <= 0:
-            raise ValueError("timeout_seconds must be > 0 or None")
-        if max_transient_retries < 0:
-            raise ValueError("max_transient_retries must be >= 0")
-        if retry_backoff_seconds < 0:
-            raise ValueError("retry_backoff_seconds must be >= 0")
-        if request_interval_seconds < 0:
-            raise ValueError("request_interval_seconds must be >= 0")
+        _validate_gemini_options(
+            timeout_seconds,
+            max_transient_retries,
+            retry_backoff_seconds,
+            request_interval_seconds,
+        )
 
         client_kwargs: dict[str, Any] = {"api_key": api_key}
         if timeout_seconds is not None:
@@ -689,44 +716,114 @@ def is_supported_mime_type(mime_type: str) -> bool:
     )
 
 
+def _extract_pdf_content(
+    drive: DriveClient,
+    classifier: ClassifierClient | None,
+    file_id: str,
+    filename: str,
+) -> ExtractedContent:
+    """Extract text from a PDF, falling back to OCR when content is sparse."""
+    raw_bytes = drive.download_bytes(file_id)
+    text = extract_pdf_text(raw_bytes)
+    if len("".join(text.split())) >= MIN_PDF_TEXT_CHARS:
+        return ExtractedContent(text=text, raw_bytes=raw_bytes)
+
+    if classifier is None:
+        reason = (
+            ""
+            if text.strip()
+            else "scanned/image-only PDF requires Gemini OCR (content not examined)"
+        )
+        return ExtractedContent(
+            text=text, raw_bytes=raw_bytes, unexamined_reason=reason
+        )
+    if not raw_bytes:
+        reason = "" if text.strip() else "empty PDF (content not examined)"
+        return ExtractedContent(
+            text=text, raw_bytes=raw_bytes, unexamined_reason=reason
+        )
+    if len(raw_bytes) > MAX_MULTIMODAL_BYTES:
+        reason = (
+            ""
+            if text.strip()
+            else "PDF exceeds multimodal size limit for OCR (content not examined)"
+        )
+        return ExtractedContent(
+            text=text, raw_bytes=raw_bytes, unexamined_reason=reason
+        )
+
+    ocr_text = classifier.extract_text_from_bytes(raw_bytes, PDF_MIME, filename)
+    if ocr_text:
+        text = ocr_text
+    return ExtractedContent(text=text, raw_bytes=raw_bytes)
+
+
+def _extract_image_content(
+    drive: DriveClient,
+    classifier: ClassifierClient | None,
+    file_id: str,
+    filename: str,
+    mime_type: str,
+) -> ExtractedContent:
+    """Extract text from an image via Gemini OCR when available and within size limits."""
+    raw_bytes = drive.download_bytes(file_id)
+    if classifier is None:
+        return ExtractedContent(
+            text="",
+            raw_bytes=raw_bytes,
+            unexamined_reason=(
+                f"image '{mime_type}' requires Gemini OCR (content not examined)"
+            ),
+        )
+    if not raw_bytes:
+        return ExtractedContent(
+            text="",
+            raw_bytes=raw_bytes,
+            unexamined_reason=f"empty image '{mime_type}' (content not examined)",
+        )
+    if len(raw_bytes) > MAX_MULTIMODAL_BYTES:
+        return ExtractedContent(
+            text="",
+            raw_bytes=raw_bytes,
+            unexamined_reason=(
+                f"image '{mime_type}' exceeds multimodal size limit "
+                "(content not examined)"
+            ),
+        )
+    text = classifier.extract_text_from_bytes(raw_bytes, mime_type, filename)
+    return ExtractedContent(text=text, raw_bytes=raw_bytes)
+
+
 def extract_file_content(
     drive: DriveClient,
     classifier: ClassifierClient | None,
     file_meta: dict[str, Any],
-) -> tuple[str, bytes | None]:
-    """Return (extracted_text, optional_raw_bytes_for_multimodal)."""
+) -> ExtractedContent:
+    """Extract text and optional raw bytes, flagging when content was not examined."""
     file_id = file_meta["id"]
     filename = file_meta.get("name", "")
     mime_type = file_meta.get("mimeType", "")
 
     if mime_type == GDOC_MIME:
-        return drive.export_text(file_id, "text/plain"), None
+        return ExtractedContent(text=drive.export_text(file_id, "text/plain"))
     if mime_type == GSHEET_MIME:
-        return drive.export_text(file_id, "text/csv"), None
-
+        return ExtractedContent(text=drive.export_text(file_id, "text/csv"))
     if mime_type == PDF_MIME:
-        raw_bytes = drive.download_bytes(file_id)
-        text = extract_pdf_text(raw_bytes)
-        if len("".join(text.split())) < MIN_PDF_TEXT_CHARS and classifier is not None:
-            ocr_text = classifier.extract_text_from_bytes(raw_bytes, PDF_MIME, filename)
-            if ocr_text:
-                text = ocr_text
-        return text, raw_bytes
-
+        return _extract_pdf_content(drive, classifier, file_id, filename)
     if mime_type in IMAGE_MIMES:
-        raw_bytes = drive.download_bytes(file_id)
-        text = (
-            classifier.extract_text_from_bytes(raw_bytes, mime_type, filename)
-            if classifier is not None
-            else ""
-        )
-        return text, raw_bytes
-
+        return _extract_image_content(drive, classifier, file_id, filename, mime_type)
     if mime_type.startswith("text/") or mime_type in SUPPORTED_TEXT_MIMES:
         raw_bytes = drive.download_bytes(file_id)
-        return raw_bytes.decode("utf-8", errors="replace"), None
+        return ExtractedContent(text=raw_bytes.decode("utf-8", errors="replace"))
 
-    return "", None
+    return ExtractedContent(
+        text="",
+        raw_bytes=None,
+        unexamined_reason=(
+            f"unsupported MIME type '{mime_type or 'unknown'}' "
+            "(content not examined)"
+        ),
+    )
 
 
 def deterministic_text_match(rule: Rule, filename: str, text: str) -> str | None:
@@ -948,29 +1045,25 @@ def process_files(
         decision = MatchDecision(file_id=file_id, filename=filename, file_url=file_url)
 
         try:
-            text, raw_bytes = extract_file_content(drive, classifier, file_meta)
+            extracted = extract_file_content(drive, classifier, file_meta)
             matched_rule, reason = _match_first_rule(
                 rules,
                 filename=filename,
-                text=text,
-                raw_bytes=raw_bytes,
+                text=extracted.text,
+                raw_bytes=extracted.raw_bytes,
                 mime_type=mime_type,
                 classifier=classifier,
             )
 
             if matched_rule is None:
-                if not is_supported_mime_type(mime_type):
-                    reason_msg = (
-                        f"unsupported MIME type '{mime_type or 'unknown'}' "
-                        "(content not examined)"
-                    )
+                if extracted.unexamined_reason:
                     LOGGER.info(
                         "SKIPPED | file='%s' (%s) | %s",
                         filename,
                         file_id,
-                        reason_msg,
+                        extracted.unexamined_reason,
                     )
-                    decision.reason = reason_msg
+                    decision.reason = extracted.unexamined_reason
                     decisions.append(decision)
                     continue
 
@@ -1170,31 +1263,31 @@ def _positive_int(value: str) -> int:
 
 
 def _positive_float(value: str) -> float:
-    """Parse a strictly positive float CLI argument."""
+    """Parse a strictly positive finite float CLI argument."""
     try:
         parsed = float(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(
             f"expected a positive number, got '{value}'"
         ) from exc
-    if parsed <= 0:
+    if not math.isfinite(parsed) or parsed <= 0:
         raise argparse.ArgumentTypeError(
-            f"expected a positive number (> 0), got {parsed}"
+            f"expected a finite positive number (> 0), got '{value}'"
         )
     return parsed
 
 
 def _non_negative_float(value: str) -> float:
-    """Parse a non-negative float CLI argument."""
+    """Parse a non-negative finite float CLI argument."""
     try:
         parsed = float(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(
             f"expected a non-negative number, got '{value}'"
         ) from exc
-    if parsed < 0:
+    if not math.isfinite(parsed) or parsed < 0:
         raise argparse.ArgumentTypeError(
-            f"expected a non-negative number (>= 0), got {parsed}"
+            f"expected a finite non-negative number (>= 0), got '{value}'"
         )
     return parsed
 

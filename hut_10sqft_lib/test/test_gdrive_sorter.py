@@ -1491,9 +1491,20 @@ rules:
             gdrive_sorter.GeminiAdapter("k", timeout_seconds=None)
             self.assertNotIn("http_options", captured_kwargs[-1])
 
-            for bad_timeout in (0, -5.0):
+            for bad_timeout in (0, -5.0, float("nan"), float("inf"), float("-inf")):
                 with self.assertRaises(ValueError):
                     gdrive_sorter.GeminiAdapter("k", timeout_seconds=bad_timeout)
+
+            for bad_float in (float("nan"), float("inf"), float("-inf")):
+                with self.assertRaises(ValueError):
+                    gdrive_sorter.GeminiAdapter("k", retry_backoff_seconds=bad_float)
+                with self.assertRaises(ValueError):
+                    gdrive_sorter.GeminiAdapter("k", request_interval_seconds=bad_float)
+
+            # Zero remains valid for disabled backoff/pacing
+            gdrive_sorter.GeminiAdapter(
+                "k", retry_backoff_seconds=0.0, request_interval_seconds=0.0
+            )
 
     def test_gemini_adapter_503_retry_backoff_and_fallback(self):
         class FakeApiError(Exception):
@@ -1686,11 +1697,172 @@ rules:
         for flag, bad_val in (
             ("--gemini-timeout", "0"),
             ("--gemini-timeout", "-1"),
+            ("--gemini-timeout", "nan"),
+            ("--gemini-timeout", "inf"),
             ("--gemini-request-interval", "-0.5"),
+            ("--gemini-request-interval", "nan"),
+            ("--gemini-request-interval", "inf"),
         ):
             with self.assertRaises(SystemExit) as ctx:
                 parser.parse_args(["--config", "c.yaml", flag, bad_val])
             self.assertEqual(ctx.exception.code, 2)
+
+    def test_oversized_image_and_scanned_pdf_not_moved_to_unmatched_folder(self):
+        tz = ZoneInfo("America/New_York")
+        started = datetime(2026, 12, 23, 3, 0, tzinfo=tz)
+        ended = datetime(2026, 12, 23, 3, 1, tzinfo=tz)
+        folders = self._folders()
+        folders["fld_screened"] = {
+            "id": "fld_screened",
+            "name": "_screened",
+            "webViewLink": "https://drive.google.com/drive/folders/fld_screened",
+        }
+        text_match_rules = [
+            gdrive_sorter.Rule(
+                rule_id="subrule-1",
+                rule_type="text_match",
+                target_folder_id="fld_parents",
+                target_folder_name="Parent Mail",
+                report_section="other_parties",
+                patterns=["Recipient Alpha"],
+            )
+        ]
+        big_bytes = b"X" * 32
+        long_pdf_text = "A" * 50
+
+        files = [
+            {
+                "id": "f_big_img",
+                "name": "huge_photo.png",
+                "mimeType": "image/png",
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/f_big_img/view",
+            },
+            {
+                "id": "f_big_scan",
+                "name": "huge_scan.pdf",
+                "mimeType": gdrive_sorter.PDF_MIME,
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/f_big_scan/view",
+            },
+            {
+                "id": "f_big_img_match",
+                "name": "Recipient Alpha_scan.jpg",
+                "mimeType": "image/jpeg",
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/f_big_img_match/view",
+            },
+            {
+                "id": "f_big_text_pdf",
+                "name": "huge_text.pdf",
+                "mimeType": gdrive_sorter.PDF_MIME,
+                "parents": ["fld_src"],
+                "webViewLink": "https://drive.google.com/file/d/f_big_text_pdf/view",
+            },
+        ]
+        contents = {
+            "f_big_img": big_bytes,
+            "f_big_scan": b"PDF_SCAN_" + big_bytes,
+            "f_big_img_match": big_bytes,
+            "f_big_text_pdf": b"PDF_TEXT_" + big_bytes,
+        }
+
+        def fake_extract_pdf_text(data: bytes) -> str:
+            return long_pdf_text if data.startswith(b"PDF_TEXT_") else ""
+
+        drive = FakeDrive(files, folders=folders, contents=contents)
+        classifier = FakeClassifier()
+        with (
+            patch.object(gdrive_sorter, "MAX_MULTIMODAL_BYTES", 16),
+            patch.object(
+                gdrive_sorter, "extract_pdf_text", side_effect=fake_extract_pdf_text
+            ),
+        ):
+            decisions = gdrive_sorter.process_files(
+                drive=drive,
+                classifier=classifier,
+                source_folder_id="fld_src",
+                rules=text_match_rules,
+                tax_year="2026",
+                dry_run=False,
+                unmatched_folder_id="fld_screened",
+            )
+
+        by_id = {d.file_id: d for d in decisions}
+        self.assertEqual(
+            drive.moves,
+            [
+                ("f_big_img_match", "fld_parents", ["fld_src"]),
+                ("f_big_text_pdf", "fld_screened", ["fld_src"]),
+            ],
+        )
+        for unexamined_id in ("f_big_img", "f_big_scan"):
+            dec = by_id[unexamined_id]
+            self.assertFalse(dec.moved)
+            self.assertEqual(dec.destination_folder_id, "")
+            self.assertIn("content not examined", dec.reason)
+        self.assertTrue(by_id["f_big_img_match"].moved)
+        self.assertEqual(by_id["f_big_img_match"].destination_folder_id, "fld_parents")
+        self.assertTrue(by_id["f_big_text_pdf"].moved)
+        self.assertEqual(by_id["f_big_text_pdf"].destination_folder_id, "fld_screened")
+
+        report = gdrive_sorter.format_report_markdown(
+            decisions, started_at=started, ended_at=ended, dry_run=False
+        )
+        self.assertIn("huge_photo.png", report)
+        self.assertIn("huge_scan.pdf", report)
+        self.assertIn("(skipped: image 'image/png' exceeds multimodal size limit (content not examined))", report)
+        self.assertIn("(skipped: PDF exceeds multimodal size limit for OCR (content not examined))", report)
+
+        # Without a Gemini classifier, images and image-only PDFs are also retained
+        # unless a deterministic filename rule matches.
+        small_files = [
+            {
+                "id": "f_img_nocls",
+                "name": "photo.png",
+                "mimeType": "image/png",
+                "parents": ["fld_src"],
+            },
+            {
+                "id": "f_scan_nocls",
+                "name": "scan.pdf",
+                "mimeType": gdrive_sorter.PDF_MIME,
+                "parents": ["fld_src"],
+            },
+            {
+                "id": "f_scan_match_nocls",
+                "name": "Recipient Alpha_notice.pdf",
+                "mimeType": gdrive_sorter.PDF_MIME,
+                "parents": ["fld_src"],
+            },
+        ]
+        small_contents = {
+            "f_img_nocls": b"img",
+            "f_scan_nocls": b"PDF_SCAN_small",
+            "f_scan_match_nocls": b"PDF_SCAN_small",
+        }
+        drive_nocls = FakeDrive(small_files, folders=folders, contents=small_contents)
+        with patch.object(
+            gdrive_sorter, "extract_pdf_text", side_effect=fake_extract_pdf_text
+        ):
+            decisions_nocls = gdrive_sorter.process_files(
+                drive=drive_nocls,
+                classifier=None,
+                source_folder_id="fld_src",
+                rules=text_match_rules,
+                tax_year="2026",
+                dry_run=False,
+                unmatched_folder_id="fld_screened",
+            )
+        by_id_nocls = {d.file_id: d for d in decisions_nocls}
+        self.assertEqual(
+            drive_nocls.moves,
+            [("f_scan_match_nocls", "fld_parents", ["fld_src"])],
+        )
+        for unexamined_id in ("f_img_nocls", "f_scan_nocls"):
+            self.assertFalse(by_id_nocls[unexamined_id].moved)
+            self.assertEqual(by_id_nocls[unexamined_id].destination_folder_id, "")
+            self.assertIn("content not examined", by_id_nocls[unexamined_id].reason)
 
 
 if __name__ == "__main__":

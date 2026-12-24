@@ -289,7 +289,9 @@ model** on your Google Cloud / AI Studio project rather than per API key.
   ignore folders and Google Drive shortcuts
   (`application/vnd.google-apps.shortcut`), so shortcuts inside
   `SOURCE_FOLDER_ID` are never evaluated, never consume `--max-files` slots,
-  and never move. Other files with unsupported MIME types whose content is not
-  examined by `extract_file_content()` are skipped in place (never moved to
-  `UNMATCHED_FOLDER_ID`) and reported as `skipped: unsupported MIME type ...`
-  when no rule matches.
+  and never move. Other files whose content cannot be examined (such as
+  unsupported MIME types, images or image-only PDFs exceeding
+  `MAX_MULTIMODAL_BYTES`, or images/image-only PDFs run without
+  `GEMINI_API_KEY`) are skipped in place (never moved to
+  `UNMATCHED_FOLDER_ID`) and reported as `skipped: ... (content not examined)`
+  when no rule matches their filename.
