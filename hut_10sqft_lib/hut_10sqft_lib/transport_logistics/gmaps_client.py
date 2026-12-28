@@ -15,13 +15,14 @@
 """Google Maps Routes/Places client, offline static/mock ETA providers, and URL builder."""
 
 import calendar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import urllib.error
 from urllib.parse import quote_plus
 import urllib.request
@@ -58,6 +59,13 @@ class EtaResult:
     anchor_time: datetime
     anchor_type: str  # "depart_at" or "arrive_by"
     maps_url: str
+    verified: bool = True
+
+
+def _to_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def build_gmaps_directions_url(
@@ -336,14 +344,30 @@ class StaticEtaProvider(EtaProvider):
             official_urls=official_urls,
         )
 
+    def _exact_canonical(self, raw: str) -> Optional[str]:
+        norm = raw.strip().lower()
+        return self._exact_alias_map.get(norm)
+
     def _canonicalize(self, raw: str) -> str:
         norm = raw.strip().lower()
-        if norm in self._exact_alias_map:
-            return self._exact_alias_map[norm]
+        exact = self._exact_alias_map.get(norm)
+        if exact is not None:
+            return exact
         for alias_norm, canon_norm in self._substr_aliases:
-            if alias_norm in norm or norm in alias_norm:
+            if re.search(
+                rf"(?<![a-z0-9]){re.escape(alias_norm)}(?![a-z0-9])", norm
+            ):
                 return canon_norm
         return norm
+
+    def _is_same_location(self, origin: str, destination: str) -> bool:
+        o_norm = origin.strip().lower()
+        d_norm = destination.strip().lower()
+        if o_norm == d_norm:
+            return True
+        o_exact = self._exact_canonical(origin)
+        d_exact = self._exact_canonical(destination)
+        return o_exact is not None and o_exact == d_exact
 
     def _match_segment(
         self, rule: StaticEtaRule, o_canon: str, d_canon: str
@@ -400,10 +424,10 @@ class StaticEtaProvider(EtaProvider):
     def _lookup_rule_range(
         self, origin: str, destination: str, dt: datetime, anchor: str
     ) -> Optional[Tuple[float, float]]:
+        if self._is_same_location(origin, destination):
+            return (0.0, 0.0)
         o_canon = self._canonicalize(origin)
         d_canon = self._canonicalize(destination)
-        if o_canon == d_canon:
-            return (0.0, 0.0)
 
         q_mins = dt.hour * 60 + dt.minute
         tier1: List[Tuple[Tuple[int, int, int, int, int], StaticEtaRule]] = []
@@ -522,17 +546,33 @@ class HybridEtaProvider(EtaProvider):
             return self.static_provider
         return self.fallback_provider
 
+    def _with_url_policy(self, res: EtaResult) -> EtaResult:
+        url = build_gmaps_directions_url(
+            res.origin,
+            res.destination,
+            res.anchor_time,
+            anchor=res.anchor_type,
+            official_only=self.official_urls,
+        )
+        if res.maps_url == url:
+            return res
+        return replace(res, maps_url=url)
+
     def get_drive_eta_depart_at(
         self, origin: str, destination: str, depart_dt: datetime
     ) -> EtaResult:
         provider = self._select_provider(origin, destination, depart_dt, "depart_at")
-        return provider.get_drive_eta_depart_at(origin, destination, depart_dt)
+        return self._with_url_policy(
+            provider.get_drive_eta_depart_at(origin, destination, depart_dt)
+        )
 
     def get_drive_eta_arrive_by(
         self, origin: str, destination: str, arrive_dt: datetime
     ) -> EtaResult:
         provider = self._select_provider(origin, destination, arrive_dt, "arrive_by")
-        return provider.get_drive_eta_arrive_by(origin, destination, arrive_dt)
+        return self._with_url_policy(
+            provider.get_drive_eta_arrive_by(origin, destination, arrive_dt)
+        )
 
     def resolve_place_address(
         self, query: str, bias_origin: Optional[str] = None
@@ -550,6 +590,7 @@ class GoogleMapsClient(EtaProvider):
         api_key: Optional[str] = None,
         official_urls: bool = False,
         timeout: float = 15.0,
+        now_fn: Optional[Callable[[], datetime]] = None,
     ):
         super().__init__(official_urls=official_urls)
         self.api_key = api_key or os.getenv("GOOGLE_MAPS_API_KEY", "")
@@ -558,6 +599,9 @@ class GoogleMapsClient(EtaProvider):
                 "GOOGLE_MAPS_API_KEY is required when using GoogleMapsClient."
             )
         self.timeout = timeout
+        self._now_fn: Callable[[], datetime] = now_fn or (
+            lambda: datetime.now(timezone.utc)
+        )
         self._eta_cache: Dict[Tuple[str, str, str], Tuple[float, float]] = {}
         self._place_cache: Dict[str, Optional[str]] = {}
 
@@ -655,15 +699,7 @@ class GoogleMapsClient(EtaProvider):
     def get_drive_eta_arrive_by(
         self, origin: str, destination: str, arrive_dt: datetime
     ) -> EtaResult:
-        """Estimate drive duration for an arrive-by target using a 2-step departure solver."""
-        guess_1 = arrive_dt - timedelta(minutes=20)
-        l1, u1 = self._get_range_at_departure(origin, destination, guess_1)
-        eta_1 = compute_target_eta_minutes(l1, u1)
-
-        guess_2 = arrive_dt - timedelta(minutes=eta_1)
-        l2, u2 = self._get_range_at_departure(origin, destination, guess_2)
-        eta_2 = compute_target_eta_minutes(l2, u2)
-
+        """Estimate drive duration for an arrive-by target using a bounded verified solver."""
         url = build_gmaps_directions_url(
             origin,
             destination,
@@ -671,15 +707,86 @@ class GoogleMapsClient(EtaProvider):
             anchor="arrive_by",
             official_only=self.official_urls,
         )
+        is_future_arrival = _to_utc(arrive_dt) > _to_utc(self._now_fn())
+        max_steps = 6
+        depart_cand = arrive_dt - timedelta(minutes=20)
+        best_feasible: Optional[Tuple[datetime, float, float]] = None
+        seen_probes = set()
+        last_probe: Optional[Tuple[float, float, int]] = None
+
+        for _ in range(max_steps):
+            was_clamped = False
+            if is_future_arrival:
+                now_utc = _to_utc(self._now_fn())
+                min_depart_utc = now_utc + timedelta(seconds=60)
+                if min_depart_utc > _to_utc(arrive_dt):
+                    break
+                if _to_utc(depart_cand) < min_depart_utc:
+                    probe_dt = (
+                        min_depart_utc.astimezone(arrive_dt.tzinfo)
+                        if arrive_dt.tzinfo is not None
+                        else min_depart_utc.replace(tzinfo=None)
+                    )
+                    was_clamped = True
+                else:
+                    probe_dt = depart_cand
+            else:
+                probe_dt = depart_cand
+
+            probe_key = _to_utc(probe_dt).replace(second=0, microsecond=0)
+            if probe_key in seen_probes:
+                break
+            seen_probes.add(probe_key)
+
+            lower, upper = self._get_range_at_departure(origin, destination, probe_dt)
+            eta = compute_target_eta_minutes(lower, upper)
+            last_probe = (lower, upper, eta)
+            arrival_at_probe = probe_dt + timedelta(minutes=eta)
+            needed_depart = arrive_dt - timedelta(minutes=eta)
+
+            if arrival_at_probe <= arrive_dt:
+                if best_feasible is None or probe_dt > best_feasible[0]:
+                    best_feasible = (probe_dt, lower, upper)
+                if probe_dt == needed_depart:
+                    break
+                depart_cand = needed_depart
+            else:
+                if was_clamped:
+                    break
+                depart_cand = min(needed_depart, probe_dt - timedelta(minutes=5))
+
+        if best_feasible is not None:
+            best_dep, best_l, best_u = best_feasible
+            effective_mins = max(
+                0, math.ceil((arrive_dt - best_dep).total_seconds() / 60.0)
+            )
+            return EtaResult(
+                lower_mins=best_l,
+                upper_mins=best_u,
+                target_mins=effective_mins,
+                origin=origin,
+                destination=destination,
+                anchor_time=arrive_dt,
+                anchor_type="arrive_by",
+                maps_url=url,
+                verified=True,
+            )
+
+        if last_probe is not None:
+            last_l, last_u, last_eta = last_probe
+        else:
+            last_l = last_u = 0.0
+            last_eta = 0
         return EtaResult(
-            lower_mins=l2,
-            upper_mins=u2,
-            target_mins=eta_2,
+            lower_mins=last_l,
+            upper_mins=last_u,
+            target_mins=last_eta,
             origin=origin,
             destination=destination,
             anchor_time=arrive_dt,
             anchor_type="arrive_by",
             maps_url=url,
+            verified=False,
         )
 
     def resolve_place_address(

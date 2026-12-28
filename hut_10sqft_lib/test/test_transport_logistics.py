@@ -422,7 +422,7 @@ class TestTransportLogistics(unittest.TestCase):
             "- 12/2 Wed\n"
             "   - [ ] 3p Pickup Sam\n"
             "   - [ ] 345p-445p Dinner making\n"
-            "   - [ ] -440p Picked up Alex at home from school bus\n"
+            "   - [ ] -430p Picked up Alex at home from school bus\n"
             "   - [ ] -510p Jamie to be picked up at Community Center\n"
             "   - [ ] 530p-615p Al Karate assessment\n"
             "   - [ ] 605p-650p Sm Karate\n"
@@ -450,7 +450,7 @@ class TestTransportLogistics(unittest.TestCase):
 
         # Home / no-drive events inline without driving legs
         self.assertIn("   - [ ] 345p-445p Dinner making", output)
-        self.assertIn("   - [ ] -440p Picked up Alex at home from school bus", output)
+        self.assertIn("   - [ ] -430p Picked up Alex at home from school bus", output)
 
         # Trip 2: Pulled-forward pickup chained to clustered activities
         self.assertIn("[0435p Home --> 0500p Community Center](", output)
@@ -672,6 +672,516 @@ class TestTransportLogistics(unittest.TestCase):
         fallback.resolve_place_address.assert_called_once_with(
             "Valley Clinic", bias_origin=home
         )
+
+    def test_static_eta_does_not_treat_substring_alias_as_zero_drive(self):
+        provider = StaticEtaProvider(
+            rules=[
+                StaticEtaRule(
+                    origin="Home",
+                    destination="Gym",
+                    lower_mins=15.0,
+                    upper_mins=15.0,
+                )
+            ],
+            location_aliases={
+                "Home": ("Home", "100 Oak St, Townsville, ST 10001"),
+                "Gym": ("Gym", "200 Fitness Way, Townsville, ST 10002"),
+            },
+            default_range=(12.0, 20.0),
+        )
+        dt = datetime(2026, 12, 9, 16, 30, tzinfo=TZ)
+        # Distinct address containing "Gym" as a word prefix must NOT be 0m
+        res = provider.get_drive_eta_depart_at(
+            "Gym", "10 Gymnastics Studio Road", dt
+        )
+        self.assertNotEqual(res.target_mins, 0)
+        self.assertEqual(res.target_mins, 15)
+        # Exact configured address alias still resolves to 0m same location
+        same = provider.get_drive_eta_depart_at(
+            "Gym", "200 Fitness Way, Townsville, ST 10002", dt
+        )
+        self.assertEqual(same.target_mins, 0)
+
+    @patch("urllib.request.urlopen")
+    def test_google_maps_client_clamps_future_probe_and_reports_infeasible(
+        self, mock_urlopen
+    ):
+        sent_times = []
+
+        def make_fake(duration_secs: str):
+            def fake_urlopen(req, timeout=15.0):
+                payload = json.loads(req.data.decode("utf-8"))
+                sent_times.append(payload["departureTime"])
+                resp = MagicMock()
+                resp.read.return_value = json.dumps(
+                    {"routes": [{"duration": duration_secs}]}
+                ).encode("utf-8")
+                resp.__enter__.return_value = resp
+                return resp
+
+            return fake_urlopen
+
+        now_dt = datetime(2026, 12, 28, 16, 40, tzinfo=TZ)
+        arrive_dt = datetime(2026, 12, 28, 16, 55, tzinfo=TZ)
+
+        # Case 1: 5m drive is feasible at 16:41 -> never sends past 16:35 probe
+        mock_urlopen.side_effect = make_fake("300s")
+        client = GoogleMapsClient(api_key="test-key", now_fn=lambda: now_dt)
+        res_ok = client.get_drive_eta_arrive_by("HomeAddr", "StudioAddr", arrive_dt)
+        self.assertTrue(res_ok.verified)
+        self.assertEqual(res_ok.target_mins, 5)
+        now_utc_str = now_dt.astimezone(zoneinfo.ZoneInfo("UTC")).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        self.assertTrue(all(t >= now_utc_str for t in sent_times))
+
+        # Case 2: 25m drive is infeasible at 16:41 -> returns verified=False
+        sent_times.clear()
+        mock_urlopen.side_effect = make_fake("1500s")
+        client_late = GoogleMapsClient(api_key="test-key", now_fn=lambda: now_dt)
+        res_late = client_late.get_drive_eta_arrive_by(
+            "HomeAddr", "StudioAddr", arrive_dt
+        )
+        self.assertFalse(res_late.verified)
+        self.assertTrue(all(t >= now_utc_str for t in sent_times))
+
+    @patch("urllib.request.urlopen")
+    def test_google_maps_client_validates_selected_departure_time(
+        self, mock_urlopen
+    ):
+        def fake_urlopen(req, timeout=15.0):
+            payload = json.loads(req.data.decode("utf-8"))
+            dep = datetime.strptime(
+                payload["departureTime"], "%Y-%m-%dT%H:%M:%SZ"
+            ).replace(tzinfo=zoneinfo.ZoneInfo("UTC")).astimezone(TZ)
+            # Non-monotone traffic: 10m at 4:40, 30m at 4:50, 40m at <= 4:30
+            if (dep.hour, dep.minute) == (16, 40):
+                secs = "600s"
+            elif (dep.hour, dep.minute) == (16, 50):
+                secs = "1800s"
+            else:
+                secs = "2400s"
+            resp = MagicMock()
+            resp.read.return_value = json.dumps(
+                {"routes": [{"duration": secs}]}
+            ).encode("utf-8")
+            resp.__enter__.return_value = resp
+            return resp
+
+        mock_urlopen.side_effect = fake_urlopen
+        client = GoogleMapsClient(
+            api_key="test-key",
+            now_fn=lambda: datetime(2026, 12, 28, 12, 0, tzinfo=TZ),
+        )
+        res = client.get_drive_eta_arrive_by(
+            "HomeAddr", "StudioAddr", datetime(2026, 12, 28, 17, 0, tzinfo=TZ)
+        )
+        self.assertTrue(res.verified)
+        # Verified departure is 16:40 (20m before 17:00), NOT unverified 30m
+        self.assertEqual(res.target_mins, 20)
+
+    def test_hybrid_eta_provider_honors_official_urls_without_mutating_children(self):
+        static_child = StaticEtaProvider(
+            rules=[
+                StaticEtaRule(
+                    origin="Home",
+                    destination="North Academy",
+                    lower_mins=20.0,
+                    upper_mins=20.0,
+                )
+            ],
+            official_urls=False,
+        )
+        fallback_child = MockEtaProvider(official_urls=False)
+        hybrid = HybridEtaProvider(
+            static_provider=static_child,
+            fallback_provider=fallback_child,
+            official_urls=True,
+        )
+        dt = datetime(2026, 12, 9, 16, 30, tzinfo=TZ)
+
+        hit_arr = hybrid.get_drive_eta_arrive_by("Home", "North Academy", dt)
+        hit_dep = hybrid.get_drive_eta_depart_at("Home", "North Academy", dt)
+        miss_arr = hybrid.get_drive_eta_arrive_by("Home", "Other Venue", dt)
+        miss_dep = hybrid.get_drive_eta_depart_at("Home", "Other Venue", dt)
+
+        for res in (hit_arr, hit_dep, miss_arr, miss_dep):
+            self.assertTrue(
+                res.maps_url.startswith("https://www.google.com/maps/dir/?api=1"),
+                msg=res.maps_url,
+            )
+        # Shared child providers remain untouched
+        self.assertIn(
+            "/data=",
+            static_child.get_drive_eta_arrive_by("Home", "North Academy", dt).maps_url,
+        )
+        self.assertIn(
+            "/data=",
+            fallback_child.get_drive_eta_depart_at("Home", "Other Venue", dt).maps_url,
+        )
+
+    def test_optional_return_home_failure_keeps_primary_plan(self):
+        target_d = date(2026, 12, 3)
+        config = PlannerConfig(
+            home_name="Home",
+            home_address="HomeAddr",
+            dest_name="Airport",
+            dest_address="AirportAddr",
+            venues=[VenueRule(name="Studio", address="StudioAddr")],
+        )
+        events = [
+            ScheduleEvent(
+                summary="Studio session",
+                raw_line="- [ ] 4p-6p Studio session",
+                start=datetime(2026, 12, 3, 16, 0, tzinfo=TZ),
+                end=datetime(2026, 12, 3, 18, 0, tzinfo=TZ),
+                time_kind="range",
+                source="Kids",
+                location="StudioAddr",
+            )
+        ]
+
+        class FlakyReturnHomeEta(MockEtaProvider):
+            def get_drive_eta_depart_at(self, origin, destination, depart_dt):
+                if origin == "StudioAddr" and destination == "HomeAddr":
+                    raise RuntimeError("detour unavailable")
+                return super().get_drive_eta_depart_at(origin, destination, depart_dt)
+
+        plan = plan_daily_logistics(events, target_d, config, FlakyReturnHomeEta())
+        output = render_logistics_markdown(plan)
+        self.assertIn("Return-Home Round-Trip Window: unavailable (detour unavailable)", output)
+        self.assertIn("Studio -->", output)
+        self.assertIn("Airport", output)
+
+        # Required-leg failure still propagates
+        class RequiredLegFailEta(MockEtaProvider):
+            def get_drive_eta_arrive_by(self, origin, destination, arrive_dt):
+                if origin == "HomeAddr" and destination == "StudioAddr":
+                    raise RuntimeError("required route failed")
+                return super().get_drive_eta_arrive_by(origin, destination, arrive_dt)
+
+        with self.assertRaises(RuntimeError):
+            plan_daily_logistics(events, target_d, config, RequiredLegFailEta())
+
+    def test_home_commitment_infeasible_between_trips_reports_conflict(self):
+        target_d = date(2026, 12, 3)
+        config = _build_sample_config()
+        events = [
+            ScheduleEvent(
+                summary="Event A",
+                raw_line="- [ ] 3p-4p Event A",
+                start=datetime(2026, 12, 3, 15, 0, tzinfo=TZ),
+                end=datetime(2026, 12, 3, 16, 0, tzinfo=TZ),
+                time_kind="range",
+                source="Kids",
+                location="200 Pine Ave, Townsville, ST 10002",
+            ),
+            ScheduleEvent(
+                summary="Dinner making at home",
+                raw_line="- [ ] 410p Dinner making at home",
+                start=datetime(2026, 12, 3, 16, 10, tzinfo=TZ),
+                end=None,
+                time_kind="point",
+                source="sprint_op",
+            ),
+            ScheduleEvent(
+                summary="Event B",
+                raw_line="- [ ] 420p-5p Event B",
+                start=datetime(2026, 12, 3, 16, 20, tzinfo=TZ),
+                end=datetime(2026, 12, 3, 17, 0, tzinfo=TZ),
+                time_kind="range",
+                source="Kids",
+                location="300 Cedar Rd, Townsville, ST 10003",
+            ),
+        ]
+        eta = MockEtaProvider(default_range=(15.0, 15.0))
+        plan = plan_daily_logistics(events, target_d, config, eta)
+        output = render_logistics_markdown(plan)
+        self.assertTrue(any("Dinner making at home" in c for c in plan.conflicts))
+        self.assertIn("### Conflicts", output)
+        # Does not split into Home return + re-departure between Event A and Event B
+        leg_dests = [item.leg.dest_name for item in plan.timeline if item.leg]
+        self.assertEqual(leg_dests, ["North Academy", "Community Center", "Home"])
+
+    def test_ten_unordered_pickups_bounded_and_caps_alternatives(self):
+        target_d = date(2026, 12, 3)
+        venues = [
+            VenueRule(name=f"V{i}", address=f"Addr{i}") for i in range(10)
+        ]
+        config = PlannerConfig(
+            home_name="Home", home_address="HomeAddr", venues=venues
+        )
+        events = [
+            ScheduleEvent(
+                summary=f"Pick up at V{i}",
+                raw_line=f"- [ ] 5p Pick up at V{i}",
+                start=datetime(2026, 12, 3, 17, 0, tzinfo=TZ),
+                end=None,
+                time_kind="point",
+                source="sprint_op",
+            )
+            for i in range(10)
+        ]
+        eta = MockEtaProvider(default_range=(5.0, 5.0))
+        plan = plan_daily_logistics(events, target_d, config, eta)
+        self.assertEqual(len([item for item in plan.timeline if item.leg]), 11)
+        order_alts = [a for a in plan.alternatives if a.name.startswith("Pickup order:")]
+        self.assertLessEqual(len(order_alts), 5)
+
+    def test_pickup_deadlines_pulled_early_and_feasible_ranked_first(self):
+        target_d = date(2026, 12, 3)
+        config = PlannerConfig(
+            home_name="Home",
+            home_address="HomeAddr",
+            venues=[
+                VenueRule(name="VenueA", address="AddrA"),
+                VenueRule(name="VenueB", address="AddrB"),
+            ],
+        )
+        events = [
+            ScheduleEvent(
+                summary="Pick up at VenueA",
+                raw_line="- [ ] 5p Pick up at VenueA",
+                start=datetime(2026, 12, 3, 17, 0, tzinfo=TZ),
+                end=None,
+                time_kind="point",
+                source="sprint_op",
+            ),
+            ScheduleEvent(
+                summary="Pick up at VenueB",
+                raw_line="- [ ] 5p Pick up at VenueB",
+                start=datetime(2026, 12, 3, 17, 0, tzinfo=TZ),
+                end=None,
+                time_kind="point",
+                source="sprint_op",
+            ),
+        ]
+        eta = MockEtaProvider(default_range=(5.0, 5.0))
+        plan = plan_daily_logistics(events, target_d, config, eta)
+        pickup_legs = [
+            item.leg
+            for item in plan.timeline
+            if item.leg and item.leg.dest_name != "Home"
+        ]
+        deadline = datetime(2026, 12, 3, 17, 0, tzinfo=TZ)
+        for leg in pickup_legs:
+            self.assertLessEqual(leg.arrive_time, deadline)
+            self.assertFalse(leg.has_conflict)
+        self.assertEqual(plan.conflicts, [])
+
+    def test_passenger_not_yet_home_at_departure_flagged(self):
+        target_d = date(2026, 12, 2)
+        config = _build_sample_config()
+        events = [
+            ScheduleEvent(
+                summary="Picked up Alex at home from school bus",
+                raw_line="- [ ] -440p Picked up Alex at home from school bus",
+                start=None,
+                end=datetime(2026, 12, 2, 16, 40, tzinfo=TZ),
+                time_kind="deadline",
+                source="sprint_op",
+            ),
+            ScheduleEvent(
+                summary="Jamie to be picked up at Community Center",
+                raw_line="- [ ] -510p Jamie to be picked up at Community Center",
+                start=None,
+                end=datetime(2026, 12, 2, 17, 10, tzinfo=TZ),
+                time_kind="deadline",
+                source="sprint_op",
+            ),
+            ScheduleEvent(
+                summary="Al Karate assessment",
+                raw_line="- [ ] 530p-615p Al Karate assessment",
+                start=datetime(2026, 12, 2, 17, 30, tzinfo=TZ),
+                end=datetime(2026, 12, 2, 18, 15, tzinfo=TZ),
+                time_kind="range",
+                source="Kids",
+                location="400 Main St, Townsville, ST 10004",
+            ),
+        ]
+        eta = MockEtaProvider(
+            overrides={
+                ("100 Oak St", "300 Cedar Rd"): (25.0, 25.0),
+                ("300 Cedar Rd", "400 Main St"): (15.0, 15.0),
+                ("400 Main St", "100 Oak St"): (20.0, 20.0),
+            }
+        )
+        plan = plan_daily_logistics(events, target_d, config, eta)
+        first_leg = next(item.leg for item in plan.timeline if item.leg)
+        self.assertNotIn("Alex", first_leg.passengers)
+        self.assertTrue(first_leg.has_conflict)
+        self.assertTrue(any("Alex" in c for c in plan.conflicts))
+
+    def test_short_back_to_back_activity_never_departs_before_arrival(self):
+        target_d = date(2026, 12, 3)
+        config = _build_sample_config()
+        events = [
+            ScheduleEvent(
+                summary="Stop 1",
+                raw_line="- [ ] 3p-4p Stop 1",
+                start=datetime(2026, 12, 3, 15, 0, tzinfo=TZ),
+                end=datetime(2026, 12, 3, 16, 0, tzinfo=TZ),
+                time_kind="range",
+                source="Kids",
+                location="200 Pine Ave, Townsville, ST 10002",
+            ),
+            ScheduleEvent(
+                summary="Stop 2",
+                raw_line="- [ ] 405p-410p Stop 2",
+                start=datetime(2026, 12, 3, 16, 5, tzinfo=TZ),
+                end=datetime(2026, 12, 3, 16, 10, tzinfo=TZ),
+                time_kind="range",
+                source="Kids",
+                location="300 Cedar Rd, Townsville, ST 10003",
+            ),
+        ]
+        eta = MockEtaProvider(default_range=(15.0, 15.0))
+        plan = plan_daily_logistics(events, target_d, config, eta)
+        legs = [item.leg for item in plan.timeline if item.leg]
+        final_leg = legs[-1]
+        # Must depart no earlier than unshifted arrival (16:05 + 15m = 16:20) + 5m dwell = 16:25
+        self.assertGreaterEqual(
+            final_leg.depart_time, datetime(2026, 12, 3, 16, 25, tzinfo=TZ)
+        )
+        self.assertTrue(any(leg.has_conflict for leg in legs))
+        self.assertTrue(any("after activity ends" in c for c in plan.conflicts))
+
+    def test_ics_metadata_scoped_to_uid_and_recurrence_override(self):
+        ics_text = (
+            "BEGIN:VCALENDAR\n"
+            "BEGIN:VEVENT\n"
+            "UID:practice-1\n"
+            "SUMMARY:Practice\n"
+            "LOCATION:Field A\n"
+            "ATTENDEE;CN=Alex;PARTSTAT=ACCEPTED:mailto:alex@example.com\n"
+            "DTSTART;TZID=America/New_York:20261202T150000\n"
+            "DTEND;TZID=America/New_York:20261202T160000\n"
+            "END:VEVENT\n"
+            "BEGIN:VEVENT\n"
+            "UID:practice-2\n"
+            "SUMMARY:Practice\n"
+            "LOCATION:Field B\n"
+            "ATTENDEE;CN=Sam;PARTSTAT=ACCEPTED:mailto:sam@example.com\n"
+            "DTSTART;TZID=America/New_York:20261202T170000\n"
+            "DTEND;TZID=America/New_York:20261202T180000\n"
+            "END:VEVENT\n"
+            "BEGIN:VEVENT\n"
+            "UID:rec-1\n"
+            "SUMMARY:Club\n"
+            "LOCATION:Base Room\n"
+            "ATTENDEE;CN=Alex;PARTSTAT=ACCEPTED:mailto:alex@example.com\n"
+            "DTSTART;TZID=America/New_York:20261201T160000\n"
+            "DTEND;TZID=America/New_York:20261201T170000\n"
+            "RRULE:FREQ=DAILY;COUNT=2\n"
+            "END:VEVENT\n"
+            "BEGIN:VEVENT\n"
+            "UID:rec-1\n"
+            "RECURRENCE-ID;TZID=America/New_York:20261202T160000\n"
+            "SUMMARY:Club\n"
+            "LOCATION:Override Room\n"
+            "ATTENDEE;CN=Jamie;PARTSTAT=ACCEPTED:mailto:jamie@example.com\n"
+            "DTSTART;TZID=America/New_York:20261202T160000\n"
+            "DTEND;TZID=America/New_York:20261202T170000\n"
+            "END:VEVENT\n"
+            "END:VCALENDAR\n"
+        )
+        evs = parse_ics_with_location_and_attendees(
+            ics_text,
+            datetime(2026, 12, 1, 0, 0, tzinfo=TZ),
+            datetime(2026, 12, 2, 23, 59, tzinfo=TZ),
+            TZ,
+            cal_name="Kids",
+        )
+        p1 = next(e for e in evs if e.summary == "Practice" and e.start.hour == 15)
+        p2 = next(e for e in evs if e.summary == "Practice" and e.start.hour == 17)
+        self.assertEqual(p1.location, "Field A")
+        self.assertEqual([a["cn"] for a in p1.attendees], ["Alex"])
+        self.assertEqual(p2.location, "Field B")
+        self.assertEqual([a["cn"] for a in p2.attendees], ["Sam"])
+
+        club_base = next(e for e in evs if e.summary == "Club" and e.start.day == 1)
+        club_ovr = next(e for e in evs if e.summary == "Club" and e.start.day == 2)
+        self.assertEqual(club_base.location, "Base Room")
+        self.assertEqual([a["cn"] for a in club_base.attendees], ["Alex"])
+        self.assertEqual(club_ovr.location, "Override Room")
+        self.assertEqual([a["cn"] for a in club_ovr.attendees], ["Jamie"])
+
+    def test_merge_deadline_time_compat_distinct_cal_events_and_no_mutation(self):
+        # Thread #11: deadline requires time compatibility
+        deadline_ev = ScheduleEvent(
+            summary="Pickup Sam",
+            raw_line="- [ ] -510p Pickup Sam",
+            start=None,
+            end=datetime(2026, 12, 2, 17, 10, tzinfo=TZ),
+            time_kind="deadline",
+            source="sprint_op",
+        )
+        unrelated_cal = ScheduleEvent(
+            summary="Pickup Sam",
+            raw_line="Pickup Sam",
+            start=datetime(2026, 12, 2, 14, 0, tzinfo=TZ),
+            end=datetime(2026, 12, 2, 14, 30, tzinfo=TZ),
+            time_kind="range",
+            source="Kids",
+            location="Wrong Venue",
+        )
+        matching_cal = ScheduleEvent(
+            summary="Pickup Sam",
+            raw_line="Pickup Sam",
+            start=datetime(2026, 12, 2, 17, 0, tzinfo=TZ),
+            end=datetime(2026, 12, 2, 17, 10, tzinfo=TZ),
+            time_kind="range",
+            source="Kids",
+            location="Right Venue",
+        )
+        merged_11 = merge_sprint_and_calendar_events(
+            [deadline_ev], [unrelated_cal, matching_cal], cutoff_time=time(14, 0)
+        )
+        self.assertEqual(len(merged_11), 2)
+        dl_res = next(e for e in merged_11 if e.time_kind == "deadline")
+        self.assertEqual(dl_res.location, "Right Venue")
+
+        # Thread #12: two identical-time calendar events are both preserved
+        cal_a = ScheduleEvent(
+            summary="Practice",
+            raw_line="Practice",
+            start=datetime(2026, 12, 2, 17, 0, tzinfo=TZ),
+            end=datetime(2026, 12, 2, 18, 0, tzinfo=TZ),
+            time_kind="range",
+            source="Kids",
+            location="Field A",
+        )
+        cal_b = ScheduleEvent(
+            summary="Practice",
+            raw_line="Practice",
+            start=datetime(2026, 12, 2, 17, 0, tzinfo=TZ),
+            end=datetime(2026, 12, 2, 18, 0, tzinfo=TZ),
+            time_kind="range",
+            source="Kids",
+            location="Field B",
+        )
+        merged_12 = merge_sprint_and_calendar_events(
+            [], [cal_a, cal_b], cutoff_time=time(14, 0)
+        )
+        self.assertEqual(len(merged_12), 2)
+        self.assertEqual({e.location for e in merged_12}, {"Field A", "Field B"})
+
+        # Thread #13: reusing sprint_events list does not leak stale metadata
+        sprint_list = [
+            ScheduleEvent(
+                summary="Practice",
+                raw_line="- [ ] 5p-6p Practice",
+                start=datetime(2026, 12, 2, 17, 0, tzinfo=TZ),
+                end=datetime(2026, 12, 2, 18, 0, tzinfo=TZ),
+                time_kind="range",
+                source="sprint_op",
+            )
+        ]
+        m1 = merge_sprint_and_calendar_events(sprint_list, [cal_a])
+        m2 = merge_sprint_and_calendar_events(sprint_list, [cal_b])
+        self.assertEqual(m1[0].location, "Field A")
+        self.assertEqual(m2[0].location, "Field B")
+        self.assertEqual(sprint_list[0].location, "")
 
 
 if __name__ == "__main__":

@@ -105,18 +105,24 @@ class VenueCluster:
         return self.cluster_end
 
 
+MAX_EXACT_PICKUP_PERMUTATIONS = 6
+MAX_HEURISTIC_CANDIDATES = 64
+MAX_PICKUP_ALTERNATIVES = 5
+
+
 @dataclass
 class ReturnHomeWindow:
     """Optional round-trip home opportunity during an on-site wait gap."""
 
     wait_on_site_mins: int
-    to_home_leg: EtaResult
-    to_home_depart: datetime
-    to_home_arrive: datetime
-    back_to_venue_leg: EtaResult
-    back_depart: datetime
-    back_arrive: datetime
-    possible_dwell_mins: int
+    to_home_leg: Optional[EtaResult] = None
+    to_home_depart: Optional[datetime] = None
+    to_home_arrive: Optional[datetime] = None
+    back_to_venue_leg: Optional[EtaResult] = None
+    back_depart: Optional[datetime] = None
+    back_arrive: Optional[datetime] = None
+    possible_dwell_mins: int = -1
+    unavailable_reason: str = ""
 
 
 @dataclass
@@ -165,6 +171,7 @@ class LogisticsPlan:
     timeline: List[TimelineItem]
     alternatives: List[PlanAlternative]
     virtual_constraints: List[ClassifiedStop] = field(default_factory=list)
+    conflicts: List[str] = field(default_factory=list)
 
 
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -435,14 +442,25 @@ def _compute_return_home_window(
     to_home_depart = cluster.cluster_start + timedelta(
         minutes=config.post_dropoff_leave_buffer_mins
     )
-    to_home_eta = eta_provider.get_drive_eta_depart_at(
-        cluster.venue_address, home_addr, to_home_depart
-    )
-    to_home_arrive = to_home_depart + timedelta(minutes=to_home_eta.target_mins)
+    try:
+        to_home_eta = eta_provider.get_drive_eta_depart_at(
+            cluster.venue_address, home_addr, to_home_depart
+        )
+        to_home_arrive = to_home_depart + timedelta(minutes=to_home_eta.target_mins)
 
-    back_eta = eta_provider.get_drive_eta_arrive_by(
-        home_addr, cluster.venue_address, cluster.cluster_end
-    )
+        back_eta = eta_provider.get_drive_eta_arrive_by(
+            home_addr, cluster.venue_address, cluster.cluster_end
+        )
+    except Exception as exc:
+        return ReturnHomeWindow(
+            wait_on_site_mins=wait_mins,
+            unavailable_reason=str(exc) or exc.__class__.__name__,
+        )
+    if not to_home_eta.verified or not back_eta.verified:
+        return ReturnHomeWindow(
+            wait_on_site_mins=wait_mins,
+            unavailable_reason="unverified ETA estimate for round-trip detour",
+        )
     back_depart = cluster.cluster_end - timedelta(minutes=back_eta.target_mins)
     possible_dwell = int((back_depart - to_home_arrive).total_seconds() // 60)
 
@@ -463,12 +481,13 @@ def _split_into_trips(
     no_drive_stops: List[ClassifiedStop],
     config: PlannerConfig,
     eta_provider: EtaProvider,
-) -> List[List[VenueCluster]]:
-    """Split away clusters into separate trips when returning home between them makes sense."""
+) -> Tuple[List[List[VenueCluster]], List[str]]:
+    """Split away clusters into separate trips when returning home between them fits."""
     if not clusters:
-        return []
+        return [], []
     home_addr = config.home_address or config.home_name
     trips: List[List[VenueCluster]] = [[clusters[0]]]
+    conflicts: List[str] = []
 
     for nxt in clusters[1:]:
         prev = trips[-1][-1]
@@ -478,16 +497,7 @@ def _split_into_trips(
             trips[-1].append(nxt)
             continue
 
-        has_home_event_between = any(
-            nd.event.sort_dt is not None
-            and prev_end <= nd.event.sort_dt <= nxt_start
-            for nd in no_drive_stops
-        )
-        if has_home_event_between:
-            trips.append([nxt])
-            continue
-
-        # Estimate if returning home leaves >= min_home_stay_mins
+        # Always compute travel times before deciding whether a home stop fits
         prev_depart = prev_end + timedelta(minutes=prev.pickup_dwell_mins)
         to_home = eta_provider.get_drive_eta_depart_at(
             prev.venue_address, home_addr, prev_depart
@@ -504,12 +514,169 @@ def _split_into_trips(
         nxt_depart = nxt_target_arr - timedelta(minutes=from_home.target_mins)
         home_stay = int((nxt_depart - home_arr).total_seconds() // 60)
 
+        home_events_between = [
+            nd
+            for nd in no_drive_stops
+            if nd.event.sort_dt is not None
+            and prev_end <= nd.event.sort_dt <= nxt_start
+        ]
+        if home_events_between:
+            any_fits = False
+            for nd in home_events_between:
+                ev_start = nd.event.start or nd.event.sort_dt
+                ev_end = nd.event.end or ev_start
+                assert ev_start is not None and ev_end is not None
+                if home_arr <= nxt_depart and home_arr <= ev_start and ev_end <= nxt_depart:
+                    any_fits = True
+                else:
+                    conflicts.append(
+                        f"Home commitment '{nd.event.summary}' at {format_event_time(ev_start)} "
+                        f"does not fit between {prev.venue_name} (home arrival "
+                        f"{format_leg_time(home_arr)}) and {nxt.venue_name} "
+                        f"(depart home {format_leg_time(nxt_depart)})"
+                    )
+            if (any_fits and home_arr <= nxt_depart) or home_stay >= config.min_home_stay_mins:
+                trips.append([nxt])
+            else:
+                trips[-1].append(nxt)
+            continue
+
         if home_stay >= config.min_home_stay_mins:
             trips.append([nxt])
         else:
             trips[-1].append(nxt)
 
-    return trips
+    return trips, conflicts
+
+
+def _generate_pickup_candidates(
+    start_addr: str,
+    depart_dt: datetime,
+    pickups: List[VenueCluster],
+    eta_provider: EtaProvider,
+    max_exact_stops: int,
+) -> List[Tuple[int, ...]]:
+    n = len(pickups)
+    if n <= max_exact_stops:
+        return list(itertools.permutations(range(n)))
+
+    # Seed 1: earliest anchor first
+    seed_anchor = tuple(
+        sorted(range(n), key=lambda i: (pickups[i].anchor_time, pickups[i].venue_name))
+    )
+
+    # Seed 2: greedy nearest-neighbor using drive ETAs
+    remaining = list(range(n))
+    nn_order: List[int] = []
+    cur_addr = start_addr
+    cur_t = depart_dt
+    while remaining:
+        best_idx = remaining[0]
+        best_mins = 10**9
+        best_arr = cur_t
+        for i in remaining:
+            eta = eta_provider.get_drive_eta_depart_at(
+                cur_addr, pickups[i].venue_address, cur_t
+            )
+            if (eta.target_mins, pickups[i].anchor_time) < (
+                best_mins,
+                pickups[best_idx].anchor_time,
+            ):
+                best_mins = eta.target_mins
+                best_idx = i
+                best_arr = cur_t + timedelta(minutes=eta.target_mins)
+        nn_order.append(best_idx)
+        remaining.remove(best_idx)
+        cur_addr = pickups[best_idx].venue_address
+        cur_t = best_arr + timedelta(minutes=pickups[best_idx].pickup_dwell_mins)
+    seed_nn = tuple(nn_order)
+
+    candidates: List[Tuple[int, ...]] = []
+    seen = set()
+
+    def _add(order: Tuple[int, ...]) -> None:
+        if order not in seen and len(candidates) < MAX_HEURISTIC_CANDIDATES:
+            seen.add(order)
+            candidates.append(order)
+
+    _add(seed_anchor)
+    _add(seed_nn)
+    _add(tuple(reversed(seed_nn)))
+    for base in (seed_anchor, seed_nn):
+        for i in range(n - 1):
+            swapped = list(base)
+            swapped[i], swapped[i + 1] = swapped[i + 1], swapped[i]
+            _add(tuple(swapped))
+    return candidates
+
+
+def _simulate_pickup_order(
+    start_name: str,
+    start_addr: str,
+    depart_dt: datetime,
+    perm: Sequence[VenueCluster],
+    dest_name: str,
+    dest_addr: str,
+    eta_provider: EtaProvider,
+) -> Tuple[List[DriveLeg], int, int, int, bool]:
+    legs: List[DriveLeg] = []
+    cur_name = start_name
+    cur_addr = start_addr
+    cur_t = depart_dt
+    drive_mins = 0
+    max_lateness_secs = 0
+    all_verified = True
+
+    for p_cluster in perm:
+        eta = eta_provider.get_drive_eta_depart_at(
+            cur_addr, p_cluster.venue_address, cur_t
+        )
+        arr_t = cur_t + timedelta(minutes=eta.target_mins)
+        lateness = max(0, int((arr_t - p_cluster.anchor_time).total_seconds()))
+        if lateness > max_lateness_secs:
+            max_lateness_secs = lateness
+        if not eta.verified:
+            all_verified = False
+        legs.append(
+            DriveLeg(
+                origin_name=cur_name,
+                dest_name=p_cluster.venue_name,
+                depart_time=cur_t,
+                arrive_time=arr_t,
+                eta_result=eta,
+                passengers=p_cluster.persons,
+                label=p_cluster.stops[0].event.summary,
+                has_conflict=(lateness > 0) or (not eta.verified),
+            )
+        )
+        drive_mins += eta.target_mins
+        cur_name = p_cluster.venue_name
+        cur_addr = p_cluster.venue_address
+        cur_t = arr_t + timedelta(minutes=p_cluster.pickup_dwell_mins)
+
+    back_eta = eta_provider.get_drive_eta_depart_at(cur_addr, dest_addr, cur_t)
+    final_arr = cur_t + timedelta(minutes=back_eta.target_mins)
+    if not back_eta.verified:
+        all_verified = False
+    legs.append(
+        DriveLeg(
+            origin_name=cur_name,
+            dest_name=dest_name,
+            depart_time=cur_t,
+            arrive_time=final_arr,
+            eta_result=back_eta,
+            label=(
+                "Going back home"
+                if dest_name.lower() == "home"
+                else f"Drive to {dest_name}"
+            ),
+            has_conflict=not back_eta.verified,
+        )
+    )
+    drive_mins += back_eta.target_mins
+    away_mins = int((final_arr - depart_dt).total_seconds() // 60)
+    is_feasible = (max_lateness_secs == 0) and all_verified
+    return legs, away_mins, drive_mins, max_lateness_secs, is_feasible
 
 
 def _evaluate_unordered_pickups(
@@ -520,65 +687,114 @@ def _evaluate_unordered_pickups(
     dest_name: str,
     dest_addr: str,
     eta_provider: EtaProvider,
-) -> Tuple[List[DriveLeg], int, int, str, List[Tuple[str, int, int]]]:
-    """Evaluate all permutations of trailing pickup stops and rank by Criteria 1 & 2."""
-    best_legs: List[DriveLeg] = []
-    best_away = 10**9
-    best_drive = 10**9
-    best_order = ""
-    summaries: List[Tuple[str, int, int]] = []
+    can_depart_earlier: bool = False,
+    max_exact_stops: int = MAX_EXACT_PICKUP_PERMUTATIONS,
+    max_alternatives: int = MAX_PICKUP_ALTERNATIVES,
+) -> Tuple[List[DriveLeg], int, int, str, List[Tuple[str, int, int]], bool]:
+    """Evaluate bounded pickup orders, prioritizing deadline-feasible routes."""
+    candidate_indices = _generate_pickup_candidates(
+        start_addr, depart_dt, pickups, eta_provider, max_exact_stops
+    )
+    ranked: List[
+        Tuple[Tuple[int, int, int, int], str, List[DriveLeg], int, int, bool]
+    ] = []
 
-    for perm in itertools.permutations(pickups):
-        legs: List[DriveLeg] = []
-        cur_name = start_name
-        cur_addr = start_addr
-        cur_t = depart_dt
-        drive_mins = 0
-        for p_cluster in perm:
-            eta = eta_provider.get_drive_eta_depart_at(
-                cur_addr, p_cluster.venue_address, cur_t
+    for idx_tuple in candidate_indices:
+        perm = [pickups[i] for i in idx_tuple]
+        cand_depart = depart_dt
+        if can_depart_earlier:
+            first_eta = eta_provider.get_drive_eta_arrive_by(
+                start_addr, perm[0].venue_address, perm[0].anchor_time
             )
-            arr_t = cur_t + timedelta(minutes=eta.target_mins)
-            legs.append(
-                DriveLeg(
-                    origin_name=cur_name,
-                    dest_name=p_cluster.venue_name,
-                    depart_time=cur_t,
-                    arrive_time=arr_t,
-                    eta_result=eta,
-                    passengers=p_cluster.persons,
-                    label=p_cluster.stops[0].event.summary,
-                )
-            )
-            drive_mins += eta.target_mins
-            cur_name = p_cluster.venue_name
-            cur_addr = p_cluster.venue_address
-            cur_t = arr_t + timedelta(minutes=p_cluster.pickup_dwell_mins)
+            cand_depart = perm[0].anchor_time - timedelta(minutes=first_eta.target_mins)
 
-        back_eta = eta_provider.get_drive_eta_depart_at(cur_addr, dest_addr, cur_t)
-        final_arr = cur_t + timedelta(minutes=back_eta.target_mins)
-        legs.append(
-            DriveLeg(
-                origin_name=cur_name,
-                dest_name=dest_name,
-                depart_time=cur_t,
-                arrive_time=final_arr,
-                eta_result=back_eta,
-                label="Going back home" if dest_name.lower() == "home" else f"Drive to {dest_name}",
+        legs, away_mins, drive_mins, max_lateness_secs, is_feasible = (
+            _simulate_pickup_order(
+                start_name, start_addr, cand_depart, perm, dest_name, dest_addr, eta_provider
             )
         )
-        drive_mins += back_eta.target_mins
-        away_mins = int((final_arr - depart_dt).total_seconds() // 60)
+        if can_depart_earlier and max_lateness_secs > 0:
+            shifted_depart = cand_depart - timedelta(seconds=max_lateness_secs)
+            legs, away_mins, drive_mins, max_lateness_secs, is_feasible = (
+                _simulate_pickup_order(
+                    start_name,
+                    start_addr,
+                    shifted_depart,
+                    perm,
+                    dest_name,
+                    dest_addr,
+                    eta_provider,
+                )
+            )
+
         order_label = " → ".join(c.venue_name for c in perm)
-        summaries.append((order_label, away_mins, drive_mins))
+        score = (0 if is_feasible else 1, max_lateness_secs, away_mins, drive_mins)
+        ranked.append((score, order_label, legs, away_mins, drive_mins, is_feasible))
 
-        if (away_mins, drive_mins) < (best_away, best_drive):
-            best_away = away_mins
-            best_drive = drive_mins
-            best_legs = legs
-            best_order = order_label
+    ranked.sort(key=lambda item: item[0])
+    _, best_order, best_legs, best_away, best_drive, best_is_feasible = ranked[0]
+    alt_summaries = [
+        (order_label, away_m, drive_m)
+        for _, order_label, _, away_m, drive_m, _ in ranked[1 : 1 + max_alternatives]
+    ]
+    return (
+        best_legs,
+        best_away,
+        best_drive,
+        best_order,
+        alt_summaries,
+        best_is_feasible,
+    )
 
-    return best_legs, best_away, best_drive, best_order, summaries
+
+def _resolve_departure_passengers(
+    depart_time: datetime,
+    trip_anchor: datetime,
+    trip_persons: Sequence[str],
+    children_at_home_since: Dict[str, datetime],
+    home_pickup_events: Sequence[ClassifiedStop],
+) -> Tuple[Tuple[str, ...], List[str], List[str]]:
+    """Determine who is actually home at ``depart_time`` and report missing riders."""
+    available_with_time: List[Tuple[datetime, int, str]] = []
+    missing: List[str] = []
+    conflicts: List[str] = []
+    seen = set()
+    for idx, p in enumerate(trip_persons):
+        if p in seen:
+            continue
+        seen.add(p)
+        candidate_times: List[datetime] = []
+        home_since = children_at_home_since.get(p)
+        if home_since is not None and home_since <= depart_time:
+            candidate_times.append(home_since)
+        matching_bus = [
+            nd
+            for nd in home_pickup_events
+            if p in nd.persons and nd.event.sort_dt is not None
+        ]
+        for nd in matching_bus:
+            if nd.event.sort_dt is not None and nd.event.sort_dt <= depart_time:
+                candidate_times.append(nd.event.sort_dt)
+        if candidate_times:
+            available_with_time.append((min(candidate_times), idx, p))
+            continue
+        late_bus = next(
+            (
+                nd
+                for nd in matching_bus
+                if depart_time < nd.event.sort_dt <= trip_anchor  # type: ignore[operator]
+            ),
+            None,
+        )
+        if late_bus is not None and late_bus.event.sort_dt is not None:
+            missing.append(p)
+            conflicts.append(
+                f"{p} is not yet home at {format_leg_time(depart_time)} departure "
+                f"(home pickup at {format_event_time(late_bus.event.sort_dt)})"
+            )
+    available_with_time.sort(key=lambda item: (item[0], item[1]))
+    available = tuple(p for _, _, p in available_with_time)
+    return available, missing, conflicts
 
 
 def plan_daily_logistics(
@@ -599,7 +815,7 @@ def plan_daily_logistics(
     physical_stops.sort(key=lambda s: (s.event.sort_dt or datetime.max, s.event.summary))
 
     clusters = _merge_colocated_stops(physical_stops)
-    trips = _split_into_trips(clusters, no_drive_stops, config, eta_provider)
+    trips, conflicts = _split_into_trips(clusters, no_drive_stops, config, eta_provider)
 
     timeline: List[TimelineItem] = []
     for nd in no_drive_stops:
@@ -609,7 +825,7 @@ def plan_daily_logistics(
             )
 
     # Track children brought home chronologically by prior trips or home events
-    children_at_home: List[str] = []
+    children_at_home_since: Dict[str, datetime] = {}
     home_pickup_events = [
         nd for nd in no_drive_stops if _is_pickup_summary(nd.event.summary)
     ]
@@ -625,17 +841,7 @@ def plan_daily_logistics(
         trip_end_addr = dest_addr if is_last_trip else home_addr
 
         trip_anchor = trip[0].anchor_time
-        for nd in home_pickup_events:
-            if nd.event.sort_dt is not None and nd.event.sort_dt <= trip_anchor:
-                for p in nd.persons:
-                    if p not in children_at_home:
-                        children_at_home.append(p)
-
-        # Determine who is already at home and also has stops in this trip
         trip_persons = [p for cl in trip for p in cl.persons]
-        starting_passengers = tuple(
-            p for p in children_at_home if p in trip_persons
-        )
 
         # Case A: [leading deadline/point pickup] -> [fixed cluster] (e.g. pickup -> activity)
         # Or general sequence of stops in one trip
@@ -653,6 +859,7 @@ def plan_daily_logistics(
                 arrive_time=target_arr,
                 eta_result=inbound,
                 label=cl.stops[0].event.summary,
+                has_conflict=not inbound.verified,
             )
             timeline.append(TimelineItem(kind="LEG", sort_time=depart_home, leg=in_leg))
 
@@ -668,14 +875,17 @@ def plan_daily_logistics(
                 arrive_time=arr_end,
                 eta_result=outbound,
                 label="Going back home",
+                has_conflict=not outbound.verified,
             )
             timeline.append(TimelineItem(kind="LEG", sort_time=depart_venue, leg=out_leg))
 
             total_away_mins += int((arr_end - depart_home).total_seconds() // 60)
             total_driving_mins += inbound.target_mins + outbound.target_mins
-            for p in cl.persons:
-                if p not in children_at_home:
-                    children_at_home.append(p)
+            if not is_last_trip or trip_end_name.lower() == config.home_name.lower():
+                for p in cl.persons:
+                    prev_since = children_at_home_since.get(p)
+                    if prev_since is None or arr_end < prev_since:
+                        children_at_home_since[p] = arr_end
             continue
 
         # Find first non-pickup fixed cluster (if any) and optional trailing pickups
@@ -683,24 +893,29 @@ def plan_daily_logistics(
             (i for i, c in enumerate(trip) if not c.is_pickup), None
         )
         if first_fixed_idx is None:
-            # All items in trip are pickups (evaluate permutations from Home -> ... -> Home)
+            # All items in trip are pickups (evaluate bounded orders from Home -> ... -> Home)
             earliest = min(c.anchor_time for c in trip)
-            legs, away_m, drive_m, best_order, perm_summaries = _evaluate_unordered_pickups(
-                config.home_name,
-                home_addr,
-                earliest,
-                trip,
-                trip_end_name,
-                trip_end_addr,
-                eta_provider,
+            legs, away_m, drive_m, best_order, perm_summaries, is_feasible = (
+                _evaluate_unordered_pickups(
+                    config.home_name,
+                    home_addr,
+                    earliest,
+                    trip,
+                    trip_end_name,
+                    trip_end_addr,
+                    eta_provider,
+                    can_depart_earlier=True,
+                )
             )
+            if not is_feasible:
+                conflicts.append(
+                    f"Pickup sequence '{best_order}' cannot meet all deadlines with verified ETAs"
+                )
             for leg in legs:
                 timeline.append(TimelineItem(kind="LEG", sort_time=leg.depart_time, leg=leg))
             total_away_mins += away_m
             total_driving_mins += drive_m
             for order_label, p_away, p_drive in perm_summaries:
-                if order_label == best_order:
-                    continue
                 alternatives.append(
                     PlanAlternative(
                         name=f"Pickup order: {order_label}",
@@ -767,6 +982,14 @@ def plan_daily_logistics(
                 home_addr, next_addr, next_target_arr
             )
             dep_home = next_target_arr - timedelta(minutes=first_eta.target_mins)
+            starting_passengers, _, missing_conflicts = _resolve_departure_passengers(
+                dep_home,
+                trip_anchor,
+                trip_persons,
+                children_at_home_since,
+                home_pickup_events,
+            )
+            conflicts.extend(missing_conflicts)
             first_pk = leading_pickups[0]
             first_person = ", ".join(first_pk.persons)
             first_label = (
@@ -783,6 +1006,7 @@ def plan_daily_logistics(
                     eta_result=first_eta,
                     passengers=starting_passengers,
                     label=first_label,
+                    has_conflict=bool(missing_conflicts) or (not first_eta.verified),
                 )
             )
             total_driving_mins += first_eta.target_mins
@@ -803,6 +1027,20 @@ def plan_daily_logistics(
                 home_addr, fixed_cl.venue_address, fixed_target_arr
             )
             dep_home = fixed_target_arr - timedelta(minutes=in_eta.target_mins)
+            starting_passengers, missing_names, missing_conflicts = (
+                _resolve_departure_passengers(
+                    dep_home,
+                    trip_anchor,
+                    trip_persons,
+                    children_at_home_since,
+                    home_pickup_events,
+                )
+            )
+            conflicts.extend(missing_conflicts)
+            fallback_riders = tuple(
+                p for p in fixed_cl.persons if p not in missing_names
+            )
+            passengers = starting_passengers or fallback_riders
             person_list = ", ".join(fixed_cl.persons)
             in_leg = DriveLeg(
                 origin_name=config.home_name,
@@ -810,8 +1048,9 @@ def plan_daily_logistics(
                 depart_time=dep_home,
                 arrive_time=fixed_target_arr,
                 eta_result=in_eta,
-                passengers=starting_passengers or fixed_cl.persons,
+                passengers=passengers,
                 label=f"Drop off {person_list}" if person_list else fixed_cl.stops[0].event.summary,
+                has_conflict=bool(missing_conflicts) or (not in_eta.verified),
             )
             timeline.append(TimelineItem(kind="LEG", sort_time=dep_home, leg=in_leg))
             total_driving_mins += in_eta.target_mins
@@ -836,27 +1075,33 @@ def plan_daily_logistics(
         depart_after_fixed = cluster_end_t + timedelta(minutes=fixed_cl.pickup_dwell_mins)
 
         if trailing_stops and all(t.is_pickup for t in trailing_stops):
-            legs, _, perm_drive, best_order, perm_summaries = _evaluate_unordered_pickups(
-                fixed_cl.venue_name,
-                fixed_cl.venue_address,
-                depart_after_fixed,
-                trailing_stops,
-                trip_end_name,
-                trip_end_addr,
-                eta_provider,
+            legs, _, perm_drive, best_order, perm_summaries, is_feasible = (
+                _evaluate_unordered_pickups(
+                    fixed_cl.venue_name,
+                    fixed_cl.venue_address,
+                    depart_after_fixed,
+                    trailing_stops,
+                    trip_end_name,
+                    trip_end_addr,
+                    eta_provider,
+                    can_depart_earlier=False,
+                )
             )
+            if not is_feasible:
+                conflicts.append(
+                    f"Trailing pickup sequence '{best_order}' cannot meet all deadlines with verified ETAs"
+                )
             for leg in legs:
                 timeline.append(TimelineItem(kind="LEG", sort_time=leg.depart_time, leg=leg))
             trip_end_time = legs[-1].arrive_time
             total_driving_mins += perm_drive
-            total_away_mins += int((trip_end_time - trip_start_time).total_seconds() // 60)
+            trip_away_mins = int((trip_end_time - trip_start_time).total_seconds() // 60)
+            total_away_mins += trip_away_mins
             for order_label, p_away, p_drive in perm_summaries:
-                if order_label == best_order:
-                    continue
                 alternatives.append(
                     PlanAlternative(
                         name=f"Pickup order: {order_label}",
-                        away_from_home_mins=total_away_mins - int((trip_end_time - trip_start_time).total_seconds() // 60) + p_away,
+                        away_from_home_mins=total_away_mins - trip_away_mins + p_away,
                         driving_mins=total_driving_mins - perm_drive + p_drive,
                         summary=f"Alternate trailing pickup sequence ({order_label})",
                     )
@@ -871,6 +1116,12 @@ def plan_daily_logistics(
                         cur_addr, nxt_cl.venue_address, cur_t
                     )
                     arr_t = cur_t + timedelta(minutes=leg_eta.target_mins)
+                    is_late = arr_t > nxt_cl.anchor_time
+                    if is_late:
+                        conflicts.append(
+                            f"Pickup at {nxt_cl.venue_name} arrives {format_leg_time(arr_t)} "
+                            f"after {format_leg_time(nxt_cl.anchor_time)} deadline"
+                        )
                     timeline.append(
                         TimelineItem(
                             kind="LEG",
@@ -883,6 +1134,7 @@ def plan_daily_logistics(
                                 eta_result=leg_eta,
                                 passengers=nxt_cl.persons,
                                 label=nxt_cl.stops[0].event.summary,
+                                has_conflict=is_late or (not leg_eta.verified),
                             ),
                         )
                     )
@@ -898,8 +1150,28 @@ def plan_daily_logistics(
                         cur_addr, nxt_cl.venue_address, nxt_target_arr
                     )
                     dep_t = nxt_target_arr - timedelta(minutes=leg_eta.target_mins)
-                    has_conflict = dep_t < cur_t
                     arr_t = nxt_target_arr
+                    nxt_end = nxt_cl.cluster_end or nxt_cl.anchor_time
+                    earliest_unshifted_arr = cur_t + timedelta(
+                        minutes=leg_eta.target_mins
+                    )
+                    has_conflict = (
+                        (dep_t < cur_t)
+                        or (earliest_unshifted_arr > nxt_end)
+                        or (not leg_eta.verified)
+                    )
+                    if dep_t < cur_t:
+                        conflicts.append(
+                            f"Leave {cur_name} early at {format_leg_time(dep_t)} "
+                            f"(before {format_leg_time(cur_t)}) to arrive at {nxt_cl.venue_name} "
+                            f"by {format_leg_time(arr_t)}"
+                        )
+                    if earliest_unshifted_arr > nxt_end:
+                        conflicts.append(
+                            f"Departing {cur_name} at {format_leg_time(cur_t)} reaches "
+                            f"{nxt_cl.venue_name} at {format_leg_time(earliest_unshifted_arr)}, "
+                            f"after activity ends at {format_leg_time(nxt_end)}"
+                        )
                     timeline.append(
                         TimelineItem(
                             kind="LEG",
@@ -930,8 +1202,9 @@ def plan_daily_logistics(
                     total_driving_mins += leg_eta.target_mins
                     cur_name = nxt_cl.venue_name
                     cur_addr = nxt_cl.venue_address
-                    nxt_end = nxt_cl.cluster_end or nxt_cl.anchor_time
-                    cur_t = nxt_end + timedelta(minutes=nxt_cl.pickup_dwell_mins)
+                    cur_t = max(nxt_end, earliest_unshifted_arr) + timedelta(
+                        minutes=nxt_cl.pickup_dwell_mins
+                    )
 
             out_eta = eta_provider.get_drive_eta_depart_at(
                 cur_addr, trip_end_addr, cur_t
@@ -944,6 +1217,7 @@ def plan_daily_logistics(
                 arrive_time=trip_end_time,
                 eta_result=out_eta,
                 label="Going back home" if trip_end_name.lower() == "home" else f"Drive to {trip_end_name}",
+                has_conflict=not out_eta.verified,
             )
             timeline.append(
                 TimelineItem(kind="LEG", sort_time=cur_t, leg=out_leg)
@@ -963,7 +1237,14 @@ def plan_daily_logistics(
     )
     all_alts = [base_alt]
     for cl, win in rh_windows:
-        if win.possible_dwell_mins > 0:
+        if (
+            not win.unavailable_reason
+            and win.possible_dwell_mins > 0
+            and win.to_home_leg is not None
+            and win.back_to_venue_leg is not None
+            and win.to_home_arrive is not None
+            and win.back_depart is not None
+        ):
             extra_drive = win.to_home_leg.target_mins + win.back_to_venue_leg.target_mins
             reduced_away = max(0, total_away_mins - win.possible_dwell_mins)
             all_alts.append(
@@ -984,6 +1265,7 @@ def plan_daily_logistics(
         timeline=timeline,
         alternatives=all_alts,
         virtual_constraints=virtual_constraints,
+        conflicts=conflicts,
     )
 
 
@@ -1041,7 +1323,19 @@ def render_logistics_markdown(plan: LogisticsPlan) -> str:
             win = item.return_home_window
             if win is not None:
                 lines.append(f"      - Wait on site: {win.wait_on_site_mins} mins")
-                if win.possible_dwell_mins > 0:
+                if win.unavailable_reason:
+                    lines.append(
+                        f"      - Return-Home Round-Trip Window: unavailable ({win.unavailable_reason})"
+                    )
+                elif (
+                    win.possible_dwell_mins > 0
+                    and win.to_home_leg is not None
+                    and win.to_home_depart is not None
+                    and win.to_home_arrive is not None
+                    and win.back_to_venue_leg is not None
+                    and win.back_depart is not None
+                    and win.back_arrive is not None
+                ):
                     lines.append("      - Return-Home Round-Trip Window:")
                     lines.append(
                         f"         - [{format_leg_time(win.to_home_depart)} {cl.venue_name} --> "
@@ -1058,6 +1352,12 @@ def render_logistics_markdown(plan: LogisticsPlan) -> str:
                     lines.append(
                         "      - Return-Home Round-Trip Window: not feasible (round-trip drive exceeds wait)"
                     )
+
+    if plan.conflicts:
+        lines.append("")
+        lines.append("### Conflicts")
+        for conflict in plan.conflicts:
+            lines.append(f"- ❓ {conflict}")
 
     if plan.virtual_constraints:
         lines.append("")
