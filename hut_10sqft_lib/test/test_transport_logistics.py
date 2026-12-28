@@ -1224,11 +1224,11 @@ class TestTransportLogistics(unittest.TestCase):
             dep = datetime.strptime(
                 payload["departureTime"], "%Y-%m-%dT%H:%M:%SZ"
             ).replace(tzinfo=zoneinfo.ZoneInfo("UTC")).astimezone(TZ)
-            # Fast at 16:40:xx (10m), slow at 16:44:xx+ (20m), slow in 16:35 bucket (20m)
-            if dep.minute < 40 or dep.minute >= 44:
+            # Fast at 16:40:xx (9m -> next probe in 16:45 bucket), slow elsewhere (20m)
+            if dep.minute < 40 or dep.minute >= 45:
                 secs = "1200s"
             else:
-                secs = "600s"
+                secs = "540s"
             resp = MagicMock()
             resp.read.return_value = json.dumps(
                 {"routes": [{"duration": secs}]}
