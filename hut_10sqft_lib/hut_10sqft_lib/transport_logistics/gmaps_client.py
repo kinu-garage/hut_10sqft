@@ -707,7 +707,8 @@ class GoogleMapsClient(EtaProvider):
             anchor="arrive_by",
             official_only=self.official_urls,
         )
-        is_future_arrival = _to_utc(arrive_dt) > _to_utc(self._now_fn())
+        latest_now_utc = _to_utc(self._now_fn())
+        is_future_arrival = _to_utc(arrive_dt) > latest_now_utc
         max_steps = 6
         depart_cand = arrive_dt - timedelta(minutes=20)
         best_feasible: Optional[Tuple[datetime, float, float]] = None
@@ -718,7 +719,9 @@ class GoogleMapsClient(EtaProvider):
             was_clamped = False
             if is_future_arrival:
                 now_utc = _to_utc(self._now_fn())
-                min_depart_utc = now_utc + timedelta(seconds=60)
+                if now_utc > latest_now_utc:
+                    latest_now_utc = now_utc
+                min_depart_utc = latest_now_utc + timedelta(seconds=60)
                 if min_depart_utc > _to_utc(arrive_dt):
                     break
                 if _to_utc(depart_cand) < min_depart_utc:
@@ -760,6 +763,94 @@ class GoogleMapsClient(EtaProvider):
             effective_mins = max(
                 0, math.ceil((arrive_dt - best_dep).total_seconds() / 60.0)
             )
+            encoded_depart = arrive_dt - timedelta(minutes=effective_mins)
+
+            if is_future_arrival:
+                if _to_utc(encoded_depart) < latest_now_utc:
+                    return EtaResult(
+                        lower_mins=best_l,
+                        upper_mins=best_u,
+                        target_mins=effective_mins,
+                        origin=origin,
+                        destination=destination,
+                        anchor_time=arrive_dt,
+                        anchor_type="arrive_by",
+                        maps_url=url,
+                        verified=False,
+                    )
+                refresh_utc = _to_utc(self._now_fn())
+                if refresh_utc > latest_now_utc:
+                    latest_now_utc = refresh_utc
+                if _to_utc(encoded_depart) < latest_now_utc:
+                    return EtaResult(
+                        lower_mins=best_l,
+                        upper_mins=best_u,
+                        target_mins=effective_mins,
+                        origin=origin,
+                        destination=destination,
+                        anchor_time=arrive_dt,
+                        anchor_type="arrive_by",
+                        maps_url=url,
+                        verified=False,
+                    )
+
+            if _bucket_dt(encoded_depart) != _bucket_dt(best_dep):
+                if is_future_arrival and _to_utc(encoded_depart) < latest_now_utc + timedelta(seconds=60):
+                    return EtaResult(
+                        lower_mins=best_l,
+                        upper_mins=best_u,
+                        target_mins=effective_mins,
+                        origin=origin,
+                        destination=destination,
+                        anchor_time=arrive_dt,
+                        anchor_type="arrive_by",
+                        maps_url=url,
+                        verified=False,
+                    )
+                enc_l, enc_u = self._get_range_at_departure(
+                    origin, destination, encoded_depart
+                )
+                enc_eta = compute_target_eta_minutes(enc_l, enc_u)
+                if is_future_arrival:
+                    refresh_utc = _to_utc(self._now_fn())
+                    if refresh_utc > latest_now_utc:
+                        latest_now_utc = refresh_utc
+                    if _to_utc(encoded_depart) < latest_now_utc:
+                        return EtaResult(
+                            lower_mins=enc_l,
+                            upper_mins=enc_u,
+                            target_mins=effective_mins,
+                            origin=origin,
+                            destination=destination,
+                            anchor_time=arrive_dt,
+                            anchor_type="arrive_by",
+                            maps_url=url,
+                            verified=False,
+                        )
+                if encoded_depart + timedelta(minutes=enc_eta) <= arrive_dt:
+                    return EtaResult(
+                        lower_mins=enc_l,
+                        upper_mins=enc_u,
+                        target_mins=effective_mins,
+                        origin=origin,
+                        destination=destination,
+                        anchor_time=arrive_dt,
+                        anchor_type="arrive_by",
+                        maps_url=url,
+                        verified=True,
+                    )
+                return EtaResult(
+                    lower_mins=enc_l,
+                    upper_mins=enc_u,
+                    target_mins=enc_eta,
+                    origin=origin,
+                    destination=destination,
+                    anchor_time=arrive_dt,
+                    anchor_type="arrive_by",
+                    maps_url=url,
+                    verified=False,
+                )
+
             return EtaResult(
                 lower_mins=best_l,
                 upper_mins=best_u,

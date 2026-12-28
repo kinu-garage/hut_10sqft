@@ -688,6 +688,7 @@ def _evaluate_unordered_pickups(
     dest_addr: str,
     eta_provider: EtaProvider,
     can_depart_earlier: bool = False,
+    min_depart_time: Optional[datetime] = None,
     max_exact_stops: int = MAX_EXACT_PICKUP_PERMUTATIONS,
     max_alternatives: int = MAX_PICKUP_ALTERNATIVES,
 ) -> Tuple[List[DriveLeg], int, int, str, List[Tuple[str, int, int]], bool]:
@@ -707,6 +708,8 @@ def _evaluate_unordered_pickups(
                 start_addr, perm[0].venue_address, perm[0].anchor_time
             )
             cand_depart = perm[0].anchor_time - timedelta(minutes=first_eta.target_mins)
+            if min_depart_time is not None and cand_depart < min_depart_time:
+                cand_depart = min_depart_time
 
         legs, away_mins, drive_mins, max_lateness_secs, is_feasible = (
             _simulate_pickup_order(
@@ -715,17 +718,20 @@ def _evaluate_unordered_pickups(
         )
         if can_depart_earlier and max_lateness_secs > 0:
             shifted_depart = cand_depart - timedelta(seconds=max_lateness_secs)
-            legs, away_mins, drive_mins, max_lateness_secs, is_feasible = (
-                _simulate_pickup_order(
-                    start_name,
-                    start_addr,
-                    shifted_depart,
-                    perm,
-                    dest_name,
-                    dest_addr,
-                    eta_provider,
+            if min_depart_time is not None and shifted_depart < min_depart_time:
+                shifted_depart = min_depart_time
+            if shifted_depart != cand_depart:
+                legs, away_mins, drive_mins, max_lateness_secs, is_feasible = (
+                    _simulate_pickup_order(
+                        start_name,
+                        start_addr,
+                        shifted_depart,
+                        perm,
+                        dest_name,
+                        dest_addr,
+                        eta_provider,
+                    )
                 )
-            )
 
         order_label = " → ".join(c.venue_name for c in perm)
         score = (0 if is_feasible else 1, max_lateness_secs, away_mins, drive_mins)
@@ -834,6 +840,7 @@ def plan_daily_logistics(
     total_driving_mins = 0
     alternatives: List[PlanAlternative] = []
     rh_windows: List[Tuple[VenueCluster, ReturnHomeWindow]] = []
+    prev_trip_return_time: Optional[datetime] = None
 
     for trip_idx, trip in enumerate(trips):
         is_last_trip = trip_idx == len(trips) - 1
@@ -852,6 +859,19 @@ def plan_daily_logistics(
                 home_addr, cl.venue_address, target_arr
             )
             depart_home = target_arr - timedelta(minutes=inbound.target_mins)
+            overlaps_prev = (
+                prev_trip_return_time is not None and depart_home < prev_trip_return_time
+            )
+            if overlaps_prev:
+                conflicts.append(
+                    f"Trip to {cl.venue_name} departs {format_leg_time(depart_home)} "
+                    f"before previous trip returns at {format_leg_time(prev_trip_return_time)}"  # type: ignore[arg-type]
+                )
+            if not inbound.verified:
+                conflicts.append(
+                    f"Unverified ETA for {config.home_name} -> {cl.venue_name} "
+                    f"(arrive by {format_leg_time(target_arr)})"
+                )
             in_leg = DriveLeg(
                 origin_name=config.home_name,
                 dest_name=cl.venue_name,
@@ -859,7 +879,7 @@ def plan_daily_logistics(
                 arrive_time=target_arr,
                 eta_result=inbound,
                 label=cl.stops[0].event.summary,
-                has_conflict=not inbound.verified,
+                has_conflict=overlaps_prev or (not inbound.verified),
             )
             timeline.append(TimelineItem(kind="LEG", sort_time=depart_home, leg=in_leg))
 
@@ -868,6 +888,11 @@ def plan_daily_logistics(
                 cl.venue_address, trip_end_addr, depart_venue
             )
             arr_end = depart_venue + timedelta(minutes=outbound.target_mins)
+            if not outbound.verified:
+                conflicts.append(
+                    f"Unverified ETA for {cl.venue_name} -> {trip_end_name} "
+                    f"(depart {format_leg_time(depart_venue)})"
+                )
             out_leg = DriveLeg(
                 origin_name=cl.venue_name,
                 dest_name=trip_end_name,
@@ -881,6 +906,7 @@ def plan_daily_logistics(
 
             total_away_mins += int((arr_end - depart_home).total_seconds() // 60)
             total_driving_mins += inbound.target_mins + outbound.target_mins
+            prev_trip_return_time = arr_end
             if not is_last_trip or trip_end_name.lower() == config.home_name.lower():
                 for p in cl.persons:
                     prev_since = children_at_home_since.get(p)
@@ -905,6 +931,7 @@ def plan_daily_logistics(
                     trip_end_addr,
                     eta_provider,
                     can_depart_earlier=True,
+                    min_depart_time=prev_trip_return_time,
                 )
             )
             if not is_feasible:
@@ -915,6 +942,7 @@ def plan_daily_logistics(
                 timeline.append(TimelineItem(kind="LEG", sort_time=leg.depart_time, leg=leg))
             total_away_mins += away_m
             total_driving_mins += drive_m
+            prev_trip_return_time = legs[-1].arrive_time
             for order_label, p_away, p_drive in perm_summaries:
                 alternatives.append(
                     PlanAlternative(
@@ -951,6 +979,11 @@ def plan_daily_logistics(
                     pk.venue_address, next_addr, next_target_arr
                 )
                 dep_pk = next_target_arr - timedelta(minutes=leg_eta.target_mins)
+                if not leg_eta.verified:
+                    conflicts.append(
+                        f"Unverified ETA for {pk.venue_name} -> {next_name} "
+                        f"(arrive by {format_leg_time(next_target_arr)})"
+                    )
                 chained_legs.append(
                     DriveLeg(
                         origin_name=pk.venue_name,
@@ -959,6 +992,7 @@ def plan_daily_logistics(
                         arrive_time=next_target_arr,
                         eta_result=leg_eta,
                         label="" if carry_after_last else pk.stops[0].event.summary,
+                        has_conflict=not leg_eta.verified,
                     )
                 )
                 carry_after_last = False
@@ -982,6 +1016,19 @@ def plan_daily_logistics(
                 home_addr, next_addr, next_target_arr
             )
             dep_home = next_target_arr - timedelta(minutes=first_eta.target_mins)
+            overlaps_prev = (
+                prev_trip_return_time is not None and dep_home < prev_trip_return_time
+            )
+            if overlaps_prev:
+                conflicts.append(
+                    f"Trip to {next_name} departs {format_leg_time(dep_home)} "
+                    f"before previous trip returns at {format_leg_time(prev_trip_return_time)}"  # type: ignore[arg-type]
+                )
+            if not first_eta.verified:
+                conflicts.append(
+                    f"Unverified ETA for {config.home_name} -> {next_name} "
+                    f"(arrive by {format_leg_time(next_target_arr)})"
+                )
             starting_passengers, _, missing_conflicts = _resolve_departure_passengers(
                 dep_home,
                 trip_anchor,
@@ -1006,7 +1053,9 @@ def plan_daily_logistics(
                     eta_result=first_eta,
                     passengers=starting_passengers,
                     label=first_label,
-                    has_conflict=bool(missing_conflicts) or (not first_eta.verified),
+                    has_conflict=bool(missing_conflicts)
+                    or overlaps_prev
+                    or (not first_eta.verified),
                 )
             )
             total_driving_mins += first_eta.target_mins
@@ -1027,6 +1076,19 @@ def plan_daily_logistics(
                 home_addr, fixed_cl.venue_address, fixed_target_arr
             )
             dep_home = fixed_target_arr - timedelta(minutes=in_eta.target_mins)
+            overlaps_prev = (
+                prev_trip_return_time is not None and dep_home < prev_trip_return_time
+            )
+            if overlaps_prev:
+                conflicts.append(
+                    f"Trip to {fixed_cl.venue_name} departs {format_leg_time(dep_home)} "
+                    f"before previous trip returns at {format_leg_time(prev_trip_return_time)}"  # type: ignore[arg-type]
+                )
+            if not in_eta.verified:
+                conflicts.append(
+                    f"Unverified ETA for {config.home_name} -> {fixed_cl.venue_name} "
+                    f"(arrive by {format_leg_time(fixed_target_arr)})"
+                )
             starting_passengers, missing_names, missing_conflicts = (
                 _resolve_departure_passengers(
                     dep_home,
@@ -1050,7 +1112,9 @@ def plan_daily_logistics(
                 eta_result=in_eta,
                 passengers=passengers,
                 label=f"Drop off {person_list}" if person_list else fixed_cl.stops[0].event.summary,
-                has_conflict=bool(missing_conflicts) or (not in_eta.verified),
+                has_conflict=bool(missing_conflicts)
+                or overlaps_prev
+                or (not in_eta.verified),
             )
             timeline.append(TimelineItem(kind="LEG", sort_time=dep_home, leg=in_leg))
             total_driving_mins += in_eta.target_mins
@@ -1094,6 +1158,7 @@ def plan_daily_logistics(
             for leg in legs:
                 timeline.append(TimelineItem(kind="LEG", sort_time=leg.depart_time, leg=leg))
             trip_end_time = legs[-1].arrive_time
+            prev_trip_return_time = trip_end_time
             total_driving_mins += perm_drive
             trip_away_mins = int((trip_end_time - trip_start_time).total_seconds() // 60)
             total_away_mins += trip_away_mins
@@ -1121,6 +1186,11 @@ def plan_daily_logistics(
                         conflicts.append(
                             f"Pickup at {nxt_cl.venue_name} arrives {format_leg_time(arr_t)} "
                             f"after {format_leg_time(nxt_cl.anchor_time)} deadline"
+                        )
+                    if not leg_eta.verified:
+                        conflicts.append(
+                            f"Unverified ETA for {cur_name} -> {nxt_cl.venue_name} "
+                            f"(depart {format_leg_time(cur_t)})"
                         )
                     timeline.append(
                         TimelineItem(
@@ -1172,6 +1242,11 @@ def plan_daily_logistics(
                             f"{nxt_cl.venue_name} at {format_leg_time(earliest_unshifted_arr)}, "
                             f"after activity ends at {format_leg_time(nxt_end)}"
                         )
+                    if not leg_eta.verified:
+                        conflicts.append(
+                            f"Unverified ETA for {cur_name} -> {nxt_cl.venue_name} "
+                            f"(arrive by {format_leg_time(nxt_target_arr)})"
+                        )
                     timeline.append(
                         TimelineItem(
                             kind="LEG",
@@ -1210,6 +1285,11 @@ def plan_daily_logistics(
                 cur_addr, trip_end_addr, cur_t
             )
             trip_end_time = cur_t + timedelta(minutes=out_eta.target_mins)
+            if not out_eta.verified:
+                conflicts.append(
+                    f"Unverified ETA for {cur_name} -> {trip_end_name} "
+                    f"(depart {format_leg_time(cur_t)})"
+                )
             out_leg = DriveLeg(
                 origin_name=cur_name,
                 dest_name=trip_end_name,
@@ -1222,6 +1302,7 @@ def plan_daily_logistics(
             timeline.append(
                 TimelineItem(kind="LEG", sort_time=cur_t, leg=out_leg)
             )
+            prev_trip_return_time = trip_end_time
             total_driving_mins += out_eta.target_mins
             total_away_mins += int((trip_end_time - trip_start_time).total_seconds() // 60)
 

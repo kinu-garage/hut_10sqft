@@ -271,7 +271,7 @@ def _events_match(a: ScheduleEvent, b: ScheduleEvent) -> bool:
             return False
     na = normalize_checklist_text(a.summary).lower()
     nb = normalize_checklist_text(b.summary).lower()
-    return bool(na and nb and (na == nb or na in nb or nb in na))
+    return bool(na and nb and na == nb)
 
 
 def _copy_event(ev: ScheduleEvent) -> ScheduleEvent:
@@ -293,7 +293,19 @@ def merge_sprint_and_calendar_events(
     for cal_ev in calendar_events:
         if not _event_matches_cutoff(cal_ev, cutoff_time):
             continue
-        matched = next((sp for sp in sprint_copies if _events_match(sp, cal_ev)), None)
+        matched = next(
+            (
+                sp
+                for sp in sprint_copies
+                if _events_match(sp, cal_ev)
+                and not (
+                    sp.location
+                    and cal_ev.location
+                    and sp.location.strip().lower() != cal_ev.location.strip().lower()
+                )
+            ),
+            None,
+        )
         if matched is not None:
             if not matched.location and cal_ev.location:
                 matched.location = cal_ev.location

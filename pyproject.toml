@@ -12,7 +12,7 @@ license = {text = "Apache-2.0"}
 authors = [
     {name = "Isaac Saito", email = "iisaac.saito@gmail.com"}
 ]
-dependencies = []
+dependencies = ["python-dateutil"]
 
 [project.optional-dependencies]
 test = [

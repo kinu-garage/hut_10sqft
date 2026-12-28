@@ -1183,6 +1183,228 @@ class TestTransportLogistics(unittest.TestCase):
         self.assertEqual(m2[0].location, "Field B")
         self.assertEqual(sprint_list[0].location, "")
 
+    @patch("urllib.request.urlopen")
+    def test_google_maps_client_discards_expired_feasible_departure(
+        self, mock_urlopen
+    ):
+        clock = iter([
+            datetime(2026, 12, 28, 16, 40, tzinfo=TZ),
+            datetime(2026, 12, 28, 16, 40, tzinfo=TZ),
+            datetime(2026, 12, 28, 16, 42, tzinfo=TZ),
+        ])
+        last_clock = datetime(2026, 12, 28, 16, 42, tzinfo=TZ)
+
+        def now_fn():
+            return next(clock, last_clock)
+
+        def fake_urlopen(req, timeout=15.0):
+            resp = MagicMock()
+            resp.read.return_value = json.dumps(
+                {"routes": [{"duration": "300s"}]}
+            ).encode("utf-8")
+            resp.__enter__.return_value = resp
+            return resp
+
+        mock_urlopen.side_effect = fake_urlopen
+        client = GoogleMapsClient(api_key="test-key", now_fn=now_fn)
+        res = client.get_drive_eta_arrive_by(
+            "HomeAddr", "StudioAddr", datetime(2026, 12, 28, 16, 47, tzinfo=TZ)
+        )
+        self.assertFalse(res.verified)
+
+    @patch("urllib.request.urlopen")
+    def test_google_maps_client_verifies_rounded_departure_bucket(
+        self, mock_urlopen
+    ):
+        sent_times = []
+
+        def fake_urlopen(req, timeout=15.0):
+            payload = json.loads(req.data.decode("utf-8"))
+            sent_times.append(payload["departureTime"])
+            dep = datetime.strptime(
+                payload["departureTime"], "%Y-%m-%dT%H:%M:%SZ"
+            ).replace(tzinfo=zoneinfo.ZoneInfo("UTC")).astimezone(TZ)
+            # Fast at 16:40:xx (10m), slow at 16:44:xx+ (20m), slow in 16:35 bucket (20m)
+            if dep.minute < 40 or dep.minute >= 44:
+                secs = "1200s"
+            else:
+                secs = "600s"
+            resp = MagicMock()
+            resp.read.return_value = json.dumps(
+                {"routes": [{"duration": secs}]}
+            ).encode("utf-8")
+            resp.__enter__.return_value = resp
+            return resp
+
+        mock_urlopen.side_effect = fake_urlopen
+
+        # Case 1: best_dep = 16:40:10, gap = 14.5m -> target_mins=15 -> encoded 16:39:40
+        # crosses into unverified 16:35 bucket -> must return verified=False
+        now_cross = datetime(2026, 12, 28, 16, 39, 10, tzinfo=TZ)
+        arrive_cross = datetime(2026, 12, 28, 16, 54, 40, tzinfo=TZ)
+        client_cross = GoogleMapsClient(api_key="test-key", now_fn=lambda: now_cross)
+        res_cross = client_cross.get_drive_eta_arrive_by(
+            "HomeAddr", "StudioAddr", arrive_cross
+        )
+        self.assertFalse(res_cross.verified)
+        self.assertEqual(res_cross.target_mins, 15)
+        now_cross_utc = now_cross.astimezone(zoneinfo.ZoneInfo("UTC")).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        self.assertTrue(all(t >= now_cross_utc for t in sent_times))
+
+        # Case 2: best_dep = 16:40:40, gap = 14.5m -> target_mins=15 -> encoded 16:40:10
+        # stays in verified 16:40 bucket -> returns verified=True
+        sent_times.clear()
+        now_same = datetime(2026, 12, 28, 16, 39, 40, tzinfo=TZ)
+        arrive_same = datetime(2026, 12, 28, 16, 55, 10, tzinfo=TZ)
+        client_same = GoogleMapsClient(api_key="test-key", now_fn=lambda: now_same)
+        res_same = client_same.get_drive_eta_arrive_by(
+            "HomeAddr", "StudioAddr", arrive_same
+        )
+        self.assertTrue(res_same.verified)
+        self.assertEqual(res_same.target_mins, 15)
+
+    def test_second_pickup_trip_constrained_by_previous_trip_return(self):
+        target_d = date(2026, 12, 3)
+        config = PlannerConfig(
+            home_name="Home",
+            home_address="HomeAddr",
+            default_dwell_mins=5,
+            min_dwell_mins=5,
+            min_home_stay_mins=20,
+            venues=[
+                VenueRule(name="V0", address="Addr0"),
+                VenueRule(name="V1", address="Addr1"),
+                VenueRule(name="V2", address="Addr2"),
+                VenueRule(name="V3", address="Addr3"),
+            ],
+        )
+        events = [
+            ScheduleEvent(
+                summary="Pick up at V0",
+                raw_line="- [ ] 4p Pick up at V0",
+                start=datetime(2026, 12, 3, 16, 0, tzinfo=TZ),
+                end=None,
+                time_kind="point",
+                source="sprint_op",
+            ),
+        ] + [
+            ScheduleEvent(
+                summary=f"Pick up at V{i}",
+                raw_line=f"- [ ] 5p Pick up at V{i}",
+                start=datetime(2026, 12, 3, 17, 0, tzinfo=TZ),
+                end=None,
+                time_kind="point",
+                source="sprint_op",
+            )
+            for i in (1, 2, 3)
+        ]
+        eta = MockEtaProvider(default_range=(15.0, 15.0))
+        plan = plan_daily_logistics(events, target_d, config, eta)
+        legs = [item.leg for item in plan.timeline if item.leg]
+        trip1_return = next(leg for leg in legs if leg.origin_name == "V0" and leg.dest_name == "Home")
+        trip2_start = next(leg for leg in legs if leg.origin_name == "Home" and leg.dest_name != "V0")
+        self.assertGreaterEqual(trip2_start.depart_time, trip1_return.arrive_time)
+        self.assertTrue(any(leg.has_conflict for leg in legs))
+        self.assertTrue(bool(plan.conflicts))
+
+    def test_unverified_leading_pickup_eta_flags_conflict(self):
+        from dataclasses import replace
+
+        target_d = date(2026, 12, 3)
+        config = _build_sample_config()
+        events = [
+            ScheduleEvent(
+                summary="Jamie to be picked up at Community Center",
+                raw_line="- [ ] -500p Jamie to be picked up at Community Center",
+                start=None,
+                end=datetime(2026, 12, 3, 17, 0, tzinfo=TZ),
+                time_kind="deadline",
+                source="sprint_op",
+            ),
+            ScheduleEvent(
+                summary="Al Karate",
+                raw_line="- [ ] 530p-615p Al Karate",
+                start=datetime(2026, 12, 3, 17, 30, tzinfo=TZ),
+                end=datetime(2026, 12, 3, 18, 15, tzinfo=TZ),
+                time_kind="range",
+                source="Kids",
+                location="400 Main St, Townsville, ST 10004",
+            ),
+        ]
+
+        class UnverifiedChainEta(MockEtaProvider):
+            def get_drive_eta_arrive_by(self, origin, destination, arrive_dt):
+                res = super().get_drive_eta_arrive_by(origin, destination, arrive_dt)
+                if "300 Cedar Rd" in origin and "400 Main St" in destination:
+                    return replace(res, verified=False)
+                return res
+
+        plan = plan_daily_logistics(events, target_d, config, UnverifiedChainEta())
+        chain_leg = next(
+            item.leg
+            for item in plan.timeline
+            if item.leg and item.leg.origin_name == "Community Center"
+        )
+        self.assertTrue(chain_leg.has_conflict)
+        self.assertTrue(any("Unverified ETA" in c for c in plan.conflicts))
+
+    def test_merge_requires_exact_title_and_keeps_conflicting_location(self):
+        # Thread #19: "Class" must not absorb "Dance Class" at the same time
+        sprint_class = ScheduleEvent(
+            summary="Class",
+            raw_line="- [ ] 5p-6p Class",
+            start=datetime(2026, 12, 2, 17, 0, tzinfo=TZ),
+            end=datetime(2026, 12, 2, 18, 0, tzinfo=TZ),
+            time_kind="range",
+            source="sprint_op",
+            location="Room 1",
+        )
+        cal_dance = ScheduleEvent(
+            summary="Dance Class",
+            raw_line="Dance Class",
+            start=datetime(2026, 12, 2, 17, 0, tzinfo=TZ),
+            end=datetime(2026, 12, 2, 18, 0, tzinfo=TZ),
+            time_kind="range",
+            source="Kids",
+            location="Studio B",
+        )
+        merged_19 = merge_sprint_and_calendar_events([sprint_class], [cal_dance])
+        self.assertEqual(len(merged_19), 2)
+        self.assertEqual({e.location for e in merged_19}, {"Room 1", "Studio B"})
+
+        # Thread #20: locationless sprint row + two calendar events with different locations
+        sprint_prac = ScheduleEvent(
+            summary="Practice",
+            raw_line="- [ ] 5p-6p Practice",
+            start=datetime(2026, 12, 2, 17, 0, tzinfo=TZ),
+            end=datetime(2026, 12, 2, 18, 0, tzinfo=TZ),
+            time_kind="range",
+            source="sprint_op",
+        )
+        cal_a = ScheduleEvent(
+            summary="Practice",
+            raw_line="Practice",
+            start=datetime(2026, 12, 2, 17, 0, tzinfo=TZ),
+            end=datetime(2026, 12, 2, 18, 0, tzinfo=TZ),
+            time_kind="range",
+            source="Kids",
+            location="Field A",
+        )
+        cal_b = ScheduleEvent(
+            summary="Practice",
+            raw_line="Practice",
+            start=datetime(2026, 12, 2, 17, 0, tzinfo=TZ),
+            end=datetime(2026, 12, 2, 18, 0, tzinfo=TZ),
+            time_kind="range",
+            source="Kids",
+            location="Field B",
+        )
+        merged_20 = merge_sprint_and_calendar_events([sprint_prac], [cal_a, cal_b])
+        self.assertEqual(len(merged_20), 2)
+        self.assertEqual({e.location for e in merged_20}, {"Field A", "Field B"})
+
 
 if __name__ == "__main__":
     unittest.main()
