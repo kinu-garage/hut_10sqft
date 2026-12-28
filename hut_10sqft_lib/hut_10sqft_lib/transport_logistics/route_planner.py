@@ -130,6 +130,7 @@ class DriveLeg:
     eta_result: EtaResult
     passengers: Tuple[str, ...] = ()
     label: str = ""
+    has_conflict: bool = False
 
 
 @dataclass
@@ -896,10 +897,9 @@ def plan_daily_logistics(
                     leg_eta = eta_provider.get_drive_eta_arrive_by(
                         cur_addr, nxt_cl.venue_address, nxt_target_arr
                     )
-                    dep_t = max(
-                        cur_t, nxt_target_arr - timedelta(minutes=leg_eta.target_mins)
-                    )
-                    arr_t = dep_t + timedelta(minutes=leg_eta.target_mins)
+                    dep_t = nxt_target_arr - timedelta(minutes=leg_eta.target_mins)
+                    has_conflict = dep_t < cur_t
+                    arr_t = nxt_target_arr
                     timeline.append(
                         TimelineItem(
                             kind="LEG",
@@ -912,6 +912,7 @@ def plan_daily_logistics(
                                 eta_result=leg_eta,
                                 passengers=nxt_cl.persons,
                                 label=nxt_cl.stops[0].event.summary,
+                                has_conflict=has_conflict,
                             ),
                         )
                     )
@@ -1015,7 +1016,8 @@ def render_logistics_markdown(plan: LogisticsPlan) -> str:
                 else:
                     suffix_parts.append(f": {leg.label}")
             suffix = (" " if leg.passengers else "") + "".join(suffix_parts)
-            lines.append(f"   - [ ] {link_txt}{suffix}")
+            prefix = "❓ " if leg.has_conflict else ""
+            lines.append(f"   - [ ] {prefix}{link_txt}{suffix}")
 
         elif item.kind == "NO_DRIVE" and item.no_drive_stop is not None:
             ev = item.no_drive_stop.event

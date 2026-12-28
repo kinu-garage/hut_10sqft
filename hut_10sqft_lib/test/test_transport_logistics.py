@@ -23,6 +23,7 @@ import zoneinfo
 from hut_10sqft_lib.transport_logistics import (
     ActivityDwellRule,
     GoogleMapsClient,
+    HybridEtaProvider,
     MockEtaProvider,
     PlannerConfig,
     ScheduleEvent,
@@ -553,6 +554,124 @@ class TestTransportLogistics(unittest.TestCase):
         # 4:55p - 10m swim dwell = 4:45p arrival
         self.assertEqual(first_leg.arrive_time.hour, 16)
         self.assertEqual(first_leg.arrive_time.minute, 45)
+
+    def test_back_to_back_transition_pulls_early_and_flags_conflict(self):
+        target_d = date(2026, 12, 28)
+        config = _build_sample_config()
+        clinic_addr = "500 Valley Rd, Neighborville, ST 10005"
+        events = [
+            ScheduleEvent(
+                summary="Al dental appointment",
+                raw_line="- [ ] 330p-530p Al dental appointment",
+                start=datetime(2026, 12, 28, 15, 30, tzinfo=TZ),
+                end=datetime(2026, 12, 28, 17, 30, tzinfo=TZ),
+                time_kind="range",
+                source="Kids",
+                location=clinic_addr,
+            ),
+            ScheduleEvent(
+                summary="Al Karate",
+                raw_line="- [ ] 530p-610p Al Karate",
+                start=datetime(2026, 12, 28, 17, 30, tzinfo=TZ),
+                end=datetime(2026, 12, 28, 18, 10, tzinfo=TZ),
+                time_kind="range",
+                source="Kids",
+                location="400 Main St, Townsville, ST 10004",
+            ),
+            ScheduleEvent(
+                summary="Sm Karate",
+                raw_line="- [ ] 605p-650p Sm Karate",
+                start=datetime(2026, 12, 28, 18, 5, tzinfo=TZ),
+                end=datetime(2026, 12, 28, 18, 50, tzinfo=TZ),
+                time_kind="range",
+                source="Kids",
+                location="400 Main St, Townsville, ST 10004",
+            ),
+        ]
+        eta = MockEtaProvider(
+            overrides={
+                ("100 Oak St", "500 Valley Rd"): (22.0, 22.0),
+                ("500 Valley Rd", "400 Main St"): (32.0, 32.0),
+                ("400 Main St", "100 Oak St"): (21.0, 21.0),
+            }
+        )
+        plan = plan_daily_logistics(events, target_d, config, eta)
+        output = render_logistics_markdown(plan)
+
+        # Colliding leg is pulled earlier (5:20p - 32m = 4:48p) and flagged with ❓
+        self.assertIn(f"   - [ ] ❓ [0448p {clinic_addr} --> 0520p Martial Arts Studio](", output)
+        # Ordered after the dental appointment and before the Karate cluster
+        idx_dentist = output.index("330p-530p Al dental appointment")
+        idx_leg2 = output.index("❓ [0448p")
+        idx_karate = output.index("530p-610p Al Karate, 605p-650p Sm Karate")
+        self.assertLess(idx_dentist, idx_leg2)
+        self.assertLess(idx_leg2, idx_karate)
+        # Non-colliding legs are NOT prefixed with ❓
+        self.assertNotIn("❓ [0303p", output)
+        self.assertNotIn("❓ [0700p", output)
+        # Link anchor matches arrive_by 17:20 (!6e1)
+        leg2 = next(
+            item.leg for item in plan.timeline if item.leg and item.leg.has_conflict
+        )
+        self.assertEqual(leg2.eta_result.anchor_type, "arrive_by")
+        self.assertIn("!6e1!", leg2.eta_result.maps_url)
+
+    def test_hybrid_eta_provider_uses_static_first_and_fallback_on_miss(self):
+        static_provider = StaticEtaProvider(
+            rules=[
+                StaticEtaRule(
+                    origin="Home",
+                    destination="North Academy",
+                    lower_mins=29.0,
+                    upper_mins=29.0,
+                    anchor="arrive_by",
+                    days="weekday",
+                    time_start_mins=16 * 60,
+                    time_end_mins=17 * 60 + 25,
+                )
+            ],
+            location_aliases={
+                "Home": ("Home", "100 Oak St, Townsville, ST 10001"),
+                "North Academy": ("North Academy", "200 Pine Ave, Townsville, ST 10002"),
+            },
+        )
+        fallback = MagicMock()
+        fallback_eta = MockEtaProvider(
+            overrides={("100 Oak St", "500 Valley Rd"): (22.0, 22.0)}
+        )
+        fallback.get_drive_eta_arrive_by.side_effect = fallback_eta.get_drive_eta_arrive_by
+        fallback.get_drive_eta_depart_at.side_effect = fallback_eta.get_drive_eta_depart_at
+        fallback.resolve_place_address.return_value = "500 Valley Rd, Neighborville, ST 10005"
+
+        hybrid = HybridEtaProvider(static_provider=static_provider, fallback_provider=fallback)
+        home = "100 Oak St, Townsville, ST 10001"
+        nacad = "200 Pine Ave, Townsville, ST 10002"
+        clinic = "500 Valley Rd, Neighborville, ST 10005"
+        dt = datetime(2026, 12, 9, 16, 30, tzinfo=TZ)
+
+        # Static hit -> does not call fallback
+        hit = hybrid.get_drive_eta_arrive_by(home, nacad, dt)
+        self.assertEqual(hit.target_mins, 29)
+        fallback.get_drive_eta_arrive_by.assert_not_called()
+
+        # Same location -> 0m without calling fallback
+        same = hybrid.get_drive_eta_depart_at(home, home, dt)
+        self.assertEqual(same.target_mins, 0)
+        fallback.get_drive_eta_depart_at.assert_not_called()
+
+        # Unconfigured segment -> delegates to fallback
+        miss = hybrid.get_drive_eta_arrive_by(home, clinic, dt)
+        self.assertEqual(miss.target_mins, 22)
+        fallback.get_drive_eta_arrive_by.assert_called_once_with(home, clinic, dt)
+
+        # Place resolution delegates to fallback
+        self.assertEqual(
+            hybrid.resolve_place_address("Valley Clinic", bias_origin=home),
+            "500 Valley Rd, Neighborville, ST 10005",
+        )
+        fallback.resolve_place_address.assert_called_once_with(
+            "Valley Clinic", bias_origin=home
+        )
 
 
 if __name__ == "__main__":

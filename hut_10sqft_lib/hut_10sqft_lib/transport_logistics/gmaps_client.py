@@ -397,9 +397,9 @@ class StaticEtaProvider(EtaProvider):
             return covered, span, dist
         return True, 1440, 0
 
-    def _lookup_range(
+    def _lookup_rule_range(
         self, origin: str, destination: str, dt: datetime, anchor: str
-    ) -> Tuple[float, float]:
+    ) -> Optional[Tuple[float, float]]:
         o_canon = self._canonicalize(origin)
         d_canon = self._canonicalize(destination)
         if o_canon == d_canon:
@@ -436,7 +436,19 @@ class StaticEtaProvider(EtaProvider):
             tier3.sort(key=lambda item: item[0])
             best = tier3[0][1]
             return (best.lower_mins, best.upper_mins)
-        return self.default_range
+        return None
+
+    def has_matching_rule(
+        self, origin: str, destination: str, dt: datetime, anchor: str
+    ) -> bool:
+        """Return True if a static rule matches this segment (or origin == destination)."""
+        return self._lookup_rule_range(origin, destination, dt, anchor) is not None
+
+    def _lookup_range(
+        self, origin: str, destination: str, dt: datetime, anchor: str
+    ) -> Tuple[float, float]:
+        matched = self._lookup_rule_range(origin, destination, dt, anchor)
+        return matched if matched is not None else self.default_range
 
     def get_drive_eta_depart_at(
         self, origin: str, destination: str, depart_dt: datetime
@@ -482,6 +494,51 @@ class StaticEtaProvider(EtaProvider):
             anchor_time=arrive_dt,
             anchor_type="arrive_by",
             maps_url=url,
+        )
+
+
+class HybridEtaProvider(EtaProvider):
+    """Consults StaticEtaProvider first and falls back to another provider for unconfigured segments.
+
+    Any configured segment rule (including nearest-time / alternate-day fallbacks)
+    is served from ``static_provider`` to avoid unexpected API usage; completely
+    unconfigured origin/destination pairs delegate to ``fallback_provider``.
+    """
+
+    def __init__(
+        self,
+        static_provider: StaticEtaProvider,
+        fallback_provider: EtaProvider,
+        official_urls: bool = False,
+    ):
+        super().__init__(official_urls=official_urls)
+        self.static_provider = static_provider
+        self.fallback_provider = fallback_provider
+
+    def _select_provider(
+        self, origin: str, destination: str, dt: datetime, anchor: str
+    ) -> EtaProvider:
+        if self.static_provider.has_matching_rule(origin, destination, dt, anchor):
+            return self.static_provider
+        return self.fallback_provider
+
+    def get_drive_eta_depart_at(
+        self, origin: str, destination: str, depart_dt: datetime
+    ) -> EtaResult:
+        provider = self._select_provider(origin, destination, depart_dt, "depart_at")
+        return provider.get_drive_eta_depart_at(origin, destination, depart_dt)
+
+    def get_drive_eta_arrive_by(
+        self, origin: str, destination: str, arrive_dt: datetime
+    ) -> EtaResult:
+        provider = self._select_provider(origin, destination, arrive_dt, "arrive_by")
+        return provider.get_drive_eta_arrive_by(origin, destination, arrive_dt)
+
+    def resolve_place_address(
+        self, query: str, bias_origin: Optional[str] = None
+    ) -> Optional[str]:
+        return self.fallback_provider.resolve_place_address(
+            query, bias_origin=bias_origin
         )
 
 
