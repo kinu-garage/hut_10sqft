@@ -176,6 +176,24 @@ def parse_daily_block_for_date(
     return events
 
 
+def _split_ical_params(key_part: str) -> List[str]:
+    """Split an iCalendar property's ``;``-delimited parameters outside quoted values."""
+    parts: List[str] = []
+    cur: List[str] = []
+    in_quotes = False
+    for ch in key_part:
+        if ch == '"':
+            in_quotes = not in_quotes
+            cur.append(ch)
+        elif ch == ";" and not in_quotes:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return parts
+
+
 def _parse_attendee_line(raw_line: str) -> Dict[str, str]:
     """Parse an RFC 5545 ``ATTENDEE;...`` unfolded line into ``{cn, email, partstat}``."""
     prop = _split_ical_property(raw_line)
@@ -188,7 +206,7 @@ def _parse_attendee_line(raw_line: str) -> Dict[str, str]:
         email = email[7:]
     cn = ""
     partstat = ""
-    for param in key_part.split(";")[1:]:
+    for param in _split_ical_params(key_part)[1:]:
         if "=" not in param:
             continue
         p_k, p_v = param.split("=", 1)
@@ -290,14 +308,16 @@ def merge_sprint_and_calendar_events(
         if _event_matches_cutoff(ev, cutoff_time)
     ]
     unmatched_cal: List[ScheduleEvent] = []
+    matched_sprint_indices: set[int] = set()
     for cal_ev in calendar_events:
         if not _event_matches_cutoff(cal_ev, cutoff_time):
             continue
-        matched = next(
+        matched_idx = next(
             (
-                sp
-                for sp in sprint_copies
-                if _events_match(sp, cal_ev)
+                idx
+                for idx, sp in enumerate(sprint_copies)
+                if idx not in matched_sprint_indices
+                and _events_match(sp, cal_ev)
                 and not (
                     sp.location
                     and cal_ev.location
@@ -306,7 +326,9 @@ def merge_sprint_and_calendar_events(
             ),
             None,
         )
-        if matched is not None:
+        if matched_idx is not None:
+            matched_sprint_indices.add(matched_idx)
+            matched = sprint_copies[matched_idx]
             if not matched.location and cal_ev.location:
                 matched.location = cal_ev.location
             if not matched.attendees and cal_ev.attendees:

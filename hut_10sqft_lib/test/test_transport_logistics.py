@@ -1405,6 +1405,307 @@ class TestTransportLogistics(unittest.TestCase):
         self.assertEqual(len(merged_20), 2)
         self.assertEqual({e.location for e in merged_20}, {"Field A", "Field B"})
 
+    def test_explicit_location_requires_exact_venue_match(self):
+        from hut_10sqft_lib.transport_logistics.route_planner import classify_event
+
+        config = PlannerConfig(
+            home_name="Home",
+            home_address="100 Oak St",
+            venues=[VenueRule(name="Gym", address="200 Fitness Way")],
+        )
+        ev = ScheduleEvent(
+            summary="Practice",
+            raw_line="- [ ] 5p-6p Practice",
+            start=datetime(2026, 12, 3, 17, 0, tzinfo=TZ),
+            end=datetime(2026, 12, 3, 18, 0, tzinfo=TZ),
+            time_kind="range",
+            source="Kids",
+            location="10 Gymnastics Studio Road",
+        )
+        stop = classify_event(ev, config, MockEtaProvider())
+        self.assertEqual(stop.venue_address, "10 Gymnastics Studio Road")
+        self.assertEqual(stop.venue_name, "10 Gymnastics Studio Road")
+
+    def test_split_detour_failure_keeps_continuous_primary_route(self):
+        target_d = date(2026, 12, 3)
+        config = PlannerConfig(
+            home_name="Home",
+            home_address="HomeAddr",
+            dest_name="Airport",
+            dest_address="AirportAddr",
+            venues=[
+                VenueRule(name="VenueA", address="AddrA"),
+                VenueRule(name="VenueB", address="AddrB"),
+            ],
+        )
+        events = [
+            ScheduleEvent(
+                summary="Stop A",
+                raw_line="- [ ] 3p-4p Stop A",
+                start=datetime(2026, 12, 3, 15, 0, tzinfo=TZ),
+                end=datetime(2026, 12, 3, 16, 0, tzinfo=TZ),
+                time_kind="range",
+                source="Kids",
+                location="AddrA",
+            ),
+            ScheduleEvent(
+                summary="Stop B",
+                raw_line="- [ ] 5p-6p Stop B",
+                start=datetime(2026, 12, 3, 17, 0, tzinfo=TZ),
+                end=datetime(2026, 12, 3, 18, 0, tzinfo=TZ),
+                time_kind="range",
+                source="Kids",
+                location="AddrB",
+            ),
+        ]
+
+        class FlakyDetourEta(MockEtaProvider):
+            def get_drive_eta_depart_at(self, origin, destination, depart_dt):
+                if origin == "AddrA" and destination == "HomeAddr":
+                    raise RuntimeError("home detour down")
+                return super().get_drive_eta_depart_at(origin, destination, depart_dt)
+
+        plan = plan_daily_logistics(events, target_d, config, FlakyDetourEta())
+        dests = [item.leg.dest_name for item in plan.timeline if item.leg]
+        self.assertEqual(dests, ["VenueA", "VenueB", "Airport"])
+
+    def test_pickup_order_and_trailing_legs_report_onboard_riders(self):
+        target_d = date(2026, 12, 3)
+        config = PlannerConfig(
+            home_name="Home",
+            home_address="HomeAddr",
+            venues=[
+                VenueRule(name="VenueA", address="AddrA"),
+                VenueRule(name="VenueB", address="AddrB"),
+            ],
+            person_aliases={"alex": ("Alex",), "sam": ("Sam",)},
+        )
+        events = [
+            ScheduleEvent(
+                summary="Pick up Alex at VenueB",
+                raw_line="- [ ] 5p Pick up Alex at VenueB",
+                start=datetime(2026, 12, 3, 17, 0, tzinfo=TZ),
+                end=None,
+                time_kind="point",
+                source="sprint_op",
+            ),
+            ScheduleEvent(
+                summary="Pick up Sam at VenueA",
+                raw_line="- [ ] 5p Pick up Sam at VenueA",
+                start=datetime(2026, 12, 3, 17, 0, tzinfo=TZ),
+                end=None,
+                time_kind="point",
+                source="sprint_op",
+            ),
+        ]
+        eta = MockEtaProvider(
+            overrides={
+                ("HomeAddr", "AddrB"): (5.0, 5.0),
+                ("AddrB", "AddrA"): (5.0, 5.0),
+                ("AddrA", "HomeAddr"): (10.0, 10.0),
+                ("HomeAddr", "AddrA"): (10.0, 10.0),
+                ("AddrB", "HomeAddr"): (25.0, 25.0),
+            }
+        )
+        plan = plan_daily_logistics(events, target_d, config, eta)
+        legs = [item.leg for item in plan.timeline if item.leg]
+        self.assertEqual([leg.dest_name for leg in legs], ["VenueB", "VenueA", "Home"])
+        self.assertEqual(
+            [leg.passengers for leg in legs],
+            [(), ("Alex",), ("Alex", "Sam")],
+        )
+
+    def test_multi_pickup_home_return_records_riders_for_next_trip(self):
+        target_d = date(2026, 12, 3)
+        config = PlannerConfig(
+            home_name="Home",
+            home_address="HomeAddr",
+            min_home_stay_mins=20,
+            venues=[
+                VenueRule(name="SchoolA", address="AddrA"),
+                VenueRule(name="SchoolB", address="AddrB"),
+                VenueRule(name="Studio", address="AddrS"),
+            ],
+            person_aliases={"alex": ("Alex",), "sam": ("Sam",)},
+        )
+        events = [
+            ScheduleEvent(
+                summary="Pick up Alex at SchoolA",
+                raw_line="- [ ] 3p Pick up Alex at SchoolA",
+                start=datetime(2026, 12, 3, 15, 0, tzinfo=TZ),
+                end=None,
+                time_kind="point",
+                source="sprint_op",
+            ),
+            ScheduleEvent(
+                summary="Pick up Sam at SchoolB",
+                raw_line="- [ ] 310p Pick up Sam at SchoolB",
+                start=datetime(2026, 12, 3, 15, 10, tzinfo=TZ),
+                end=None,
+                time_kind="point",
+                source="sprint_op",
+            ),
+            ScheduleEvent(
+                summary="Pick up Sam at SchoolB",
+                raw_line="- [ ] -5p Pick up Sam at SchoolB",
+                start=None,
+                end=datetime(2026, 12, 3, 17, 0, tzinfo=TZ),
+                time_kind="deadline",
+                source="sprint_op",
+            ),
+            ScheduleEvent(
+                summary="Alex Studio class",
+                raw_line="- [ ] 530p-615p Alex Studio class",
+                start=datetime(2026, 12, 3, 17, 30, tzinfo=TZ),
+                end=datetime(2026, 12, 3, 18, 15, tzinfo=TZ),
+                time_kind="range",
+                source="Kids",
+                location="AddrS",
+            ),
+        ]
+        eta = MockEtaProvider(default_range=(5.0, 5.0))
+        plan = plan_daily_logistics(events, target_d, config, eta)
+        trip2_start = next(
+            item.leg
+            for item in plan.timeline
+            if item.leg and item.leg.origin_name == "Home" and item.leg.dest_name == "SchoolB"
+        )
+        self.assertIn("Alex", trip2_start.passengers)
+
+    def test_pickup_order_alternatives_include_full_day_and_fixed_prefix(self):
+        # Thread #26: all-pickup trip followed by a later fixed trip
+        target_d = date(2026, 12, 3)
+        config = PlannerConfig(
+            home_name="Home",
+            home_address="HomeAddr",
+            min_home_stay_mins=20,
+            venues=[
+                VenueRule(name="VenueA", address="AddrA"),
+                VenueRule(name="VenueB", address="AddrB"),
+                VenueRule(name="Studio", address="AddrS"),
+            ],
+        )
+        events_26 = [
+            ScheduleEvent(
+                summary="Pick up at VenueA",
+                raw_line="- [ ] 3p Pick up at VenueA",
+                start=datetime(2026, 12, 3, 15, 0, tzinfo=TZ),
+                end=None,
+                time_kind="point",
+                source="sprint_op",
+            ),
+            ScheduleEvent(
+                summary="Pick up at VenueB",
+                raw_line="- [ ] 3p Pick up at VenueB",
+                start=datetime(2026, 12, 3, 15, 0, tzinfo=TZ),
+                end=None,
+                time_kind="point",
+                source="sprint_op",
+            ),
+            ScheduleEvent(
+                summary="Studio class",
+                raw_line="- [ ] 5p-6p Studio class",
+                start=datetime(2026, 12, 3, 17, 0, tzinfo=TZ),
+                end=datetime(2026, 12, 3, 18, 0, tzinfo=TZ),
+                time_kind="range",
+                source="Kids",
+                location="AddrS",
+            ),
+        ]
+        eta = MockEtaProvider(default_range=(10.0, 10.0))
+        plan_26 = plan_daily_logistics(events_26, target_d, config, eta)
+        base_26 = plan_26.alternatives[0]
+        alt_26 = next(
+            a for a in plan_26.alternatives if a.name.startswith("Pickup order:")
+        )
+        # Symmetric 10m drives -> alternate order matches full-day recommended total
+        self.assertEqual(alt_26.away_from_home_mins, base_26.away_from_home_mins)
+        self.assertEqual(alt_26.driving_mins, base_26.driving_mins)
+
+        # Thread #27: fixed activity followed by two trailing pickups
+        events_27 = [
+            ScheduleEvent(
+                summary="Studio class",
+                raw_line="- [ ] 3p-4p Studio class",
+                start=datetime(2026, 12, 3, 15, 0, tzinfo=TZ),
+                end=datetime(2026, 12, 3, 16, 0, tzinfo=TZ),
+                time_kind="range",
+                source="Kids",
+                location="AddrS",
+            ),
+            ScheduleEvent(
+                summary="Pick up at VenueA",
+                raw_line="- [ ] 430p Pick up at VenueA",
+                start=datetime(2026, 12, 3, 16, 30, tzinfo=TZ),
+                end=None,
+                time_kind="point",
+                source="sprint_op",
+            ),
+            ScheduleEvent(
+                summary="Pick up at VenueB",
+                raw_line="- [ ] 430p Pick up at VenueB",
+                start=datetime(2026, 12, 3, 16, 30, tzinfo=TZ),
+                end=None,
+                time_kind="point",
+                source="sprint_op",
+            ),
+        ]
+        plan_27 = plan_daily_logistics(events_27, target_d, config, eta)
+        base_27 = plan_27.alternatives[0]
+        alt_27 = next(
+            a for a in plan_27.alternatives if a.name.startswith("Pickup order:")
+        )
+        # Fixed prefix must be preserved -> equal tail gives equal total away/drive time
+        self.assertEqual(alt_27.away_from_home_mins, base_27.away_from_home_mins)
+        self.assertEqual(alt_27.driving_mins, base_27.driving_mins)
+
+    def test_attendee_quoted_semicolon_and_one_to_one_sprint_merge(self):
+        # Thread #28: semicolon inside quoted CN must not truncate CN
+        from hut_10sqft_lib.transport_logistics.sprint_daily_parser import (
+            _parse_attendee_line,
+        )
+
+        parsed = _parse_attendee_line(
+            'ATTENDEE;CN="Family; Sam";PARTSTAT=ACCEPTED:mailto:opaque@example.com'
+        )
+        self.assertEqual(parsed["cn"], "Family; Sam")
+        self.assertEqual(parsed["partstat"], "ACCEPTED")
+        self.assertEqual(parsed["email"], "opaque@example.com")
+
+        # Thread #29: one sprint row matches at most one calendar occurrence
+        sprint_ev = ScheduleEvent(
+            summary="Practice",
+            raw_line="- [ ] 5p-6p Practice",
+            start=datetime(2026, 12, 2, 17, 0, tzinfo=TZ),
+            end=datetime(2026, 12, 2, 18, 0, tzinfo=TZ),
+            time_kind="range",
+            source="sprint_op",
+        )
+        cal_sam = ScheduleEvent(
+            summary="Practice",
+            raw_line="Practice",
+            start=datetime(2026, 12, 2, 17, 0, tzinfo=TZ),
+            end=datetime(2026, 12, 2, 18, 0, tzinfo=TZ),
+            time_kind="range",
+            source="Kids",
+            location="Field A",
+            attendees=[{"cn": "Sam", "email": "sam@example.com", "partstat": "ACCEPTED"}],
+        )
+        cal_alex = ScheduleEvent(
+            summary="Practice",
+            raw_line="Practice",
+            start=datetime(2026, 12, 2, 17, 0, tzinfo=TZ),
+            end=datetime(2026, 12, 2, 18, 0, tzinfo=TZ),
+            time_kind="range",
+            source="Kids",
+            location="Field A",
+            attendees=[{"cn": "Alex", "email": "alex@example.com", "partstat": "ACCEPTED"}],
+        )
+        merged = merge_sprint_and_calendar_events([sprint_ev], [cal_sam, cal_alex])
+        self.assertEqual(len(merged), 2)
+        cns = {a["cn"] for e in merged for a in e.attendees}
+        self.assertEqual(cns, {"Sam", "Alex"})
+
 
 if __name__ == "__main__":
     unittest.main()
