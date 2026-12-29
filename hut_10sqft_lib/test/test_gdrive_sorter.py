@@ -1864,6 +1864,78 @@ rules:
             self.assertEqual(by_id_nocls[unexamined_id].destination_folder_id, "")
             self.assertIn("content not examined", by_id_nocls[unexamined_id].reason)
 
+    def test_sparse_text_pdf_retained_when_ocr_cannot_run(self):
+        """A scan with only a page number extracted is not treated as screened."""
+        folders = self._folders()
+        folders["fld_screened"] = {"id": "fld_screened", "name": "_screened"}
+        rules = [
+            gdrive_sorter.Rule(
+                rule_id="subrule-1",
+                rule_type="text_match",
+                target_folder_id="fld_parents",
+                target_folder_name="Parent Mail",
+                report_section="other_parties",
+                patterns=["Recipient Alpha"],
+            )
+        ]
+        min_chars = gdrive_sorter.MIN_PDF_TEXT_CHARS
+        pdfs = {
+            "f_page_number": ("scan.pdf", "1"),
+            "f_below_limit": ("short.pdf", "A " * (min_chars - 1)),
+            "f_at_limit": ("text.pdf", "A " * min_chars),
+            "f_name_match": ("Recipient Alpha_notice.pdf", "1"),
+            "f_text_match": ("notice.pdf", "Recipient Alpha"),
+        }
+        files = [
+            {
+                "id": file_id,
+                "name": name,
+                "mimeType": gdrive_sorter.PDF_MIME,
+                "parents": ["fld_src"],
+            }
+            for file_id, (name, _) in pdfs.items()
+        ]
+        contents = {file_id: file_id.encode() for file_id in pdfs}
+
+        cases = [
+            ("no classifier", None, gdrive_sorter.MAX_MULTIMODAL_BYTES, "requires"),
+            ("oversized", FakeClassifier(), 1, "exceeds multimodal size limit"),
+        ]
+        for label, classifier, max_bytes, expected_reason in cases:
+            with self.subTest(label):
+                drive = FakeDrive(files, folders=folders, contents=contents)
+                with (
+                    patch.object(gdrive_sorter, "MAX_MULTIMODAL_BYTES", max_bytes),
+                    patch.object(
+                        gdrive_sorter,
+                        "extract_pdf_text",
+                        side_effect=lambda data: pdfs[data.decode()][1],
+                    ),
+                ):
+                    decisions = gdrive_sorter.process_files(
+                        drive=drive,
+                        classifier=classifier,
+                        source_folder_id="fld_src",
+                        rules=rules,
+                        tax_year="2026",
+                        dry_run=False,
+                        unmatched_folder_id="fld_screened",
+                    )
+
+                self.assertEqual(
+                    drive.moves,
+                    [
+                        ("f_at_limit", "fld_screened", ["fld_src"]),
+                        ("f_name_match", "fld_parents", ["fld_src"]),
+                        ("f_text_match", "fld_parents", ["fld_src"]),
+                    ],
+                )
+                by_id = {d.file_id: d for d in decisions}
+                for file_id in ("f_page_number", "f_below_limit"):
+                    self.assertFalse(by_id[file_id].moved)
+                    self.assertIn(expected_reason, by_id[file_id].reason)
+                    self.assertIn("content not examined", by_id[file_id].reason)
+
 
 if __name__ == "__main__":
     unittest.main()

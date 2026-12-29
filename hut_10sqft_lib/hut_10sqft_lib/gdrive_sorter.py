@@ -722,34 +722,39 @@ def _extract_pdf_content(
     file_id: str,
     filename: str,
 ) -> ExtractedContent:
-    """Extract text from a PDF, falling back to OCR when content is sparse."""
+    """
+    Extract text from a PDF, falling back to OCR when content is sparse.
+
+    Sparse text (for example, only a page number) does not show that a scanned
+    page was examined, so whenever OCR cannot run the PDF is marked unexamined.
+    Genuinely short text PDFs are conservatively marked as well.
+    """
     raw_bytes = drive.download_bytes(file_id)
     text = extract_pdf_text(raw_bytes)
     if len("".join(text.split())) >= MIN_PDF_TEXT_CHARS:
         return ExtractedContent(text=text, raw_bytes=raw_bytes)
 
     if classifier is None:
-        reason = (
-            ""
-            if text.strip()
-            else "scanned/image-only PDF requires Gemini OCR (content not examined)"
-        )
         return ExtractedContent(
-            text=text, raw_bytes=raw_bytes, unexamined_reason=reason
+            text=text,
+            raw_bytes=raw_bytes,
+            unexamined_reason=(
+                "scanned or sparse-text PDF requires Gemini OCR (content not examined)"
+            ),
         )
     if not raw_bytes:
-        reason = "" if text.strip() else "empty PDF (content not examined)"
         return ExtractedContent(
-            text=text, raw_bytes=raw_bytes, unexamined_reason=reason
+            text=text,
+            raw_bytes=raw_bytes,
+            unexamined_reason="empty PDF (content not examined)",
         )
     if len(raw_bytes) > MAX_MULTIMODAL_BYTES:
-        reason = (
-            ""
-            if text.strip()
-            else "PDF exceeds multimodal size limit for OCR (content not examined)"
-        )
         return ExtractedContent(
-            text=text, raw_bytes=raw_bytes, unexamined_reason=reason
+            text=text,
+            raw_bytes=raw_bytes,
+            unexamined_reason=(
+                "PDF exceeds multimodal size limit for OCR (content not examined)"
+            ),
         )
 
     ocr_text = classifier.extract_text_from_bytes(raw_bytes, PDF_MIME, filename)

@@ -294,4 +294,11 @@ model** on your Google Cloud / AI Studio project rather than per API key.
   `MAX_MULTIMODAL_BYTES`, or images/image-only PDFs run without
   `GEMINI_API_KEY`) are skipped in place (never moved to
   `UNMATCHED_FOLDER_ID`) and reported as `skipped: ... (content not examined)`
-  when no rule matches their filename.
+  when no rule matches their filename or any extracted text.
+- **Short-text PDFs when OCR cannot run:** A PDF with fewer than 40
+  non-whitespace extracted characters may be a scan whose only text is, for
+  example, a page number. If OCR cannot run (no `GEMINI_API_KEY`, or the file
+  exceeds `MAX_MULTIMODAL_BYTES`), such a PDF is treated as unexamined and stays
+  in `SOURCE_FOLDER_ID` unless a rule matches. This deliberately also retains
+  genuinely short text PDFs, which are re-scanned on every run until a rule
+  matches, OCR becomes available, or they are moved manually.
