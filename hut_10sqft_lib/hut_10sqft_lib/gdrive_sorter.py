@@ -758,9 +758,15 @@ def _extract_pdf_content(
         )
 
     ocr_text = classifier.extract_text_from_bytes(raw_bytes, PDF_MIME, filename)
-    if ocr_text:
-        text = ocr_text
-    return ExtractedContent(text=text, raw_bytes=raw_bytes)
+    if ocr_text and ocr_text.strip():
+        return ExtractedContent(text=ocr_text, raw_bytes=raw_bytes)
+    return ExtractedContent(
+        text=text,
+        raw_bytes=raw_bytes,
+        unexamined_reason=(
+            "Gemini OCR returned no readable text for PDF (content not examined)"
+        ),
+    )
 
 
 def _extract_image_content(
@@ -795,8 +801,17 @@ def _extract_image_content(
                 "(content not examined)"
             ),
         )
-    text = classifier.extract_text_from_bytes(raw_bytes, mime_type, filename)
-    return ExtractedContent(text=text, raw_bytes=raw_bytes)
+    ocr_text = classifier.extract_text_from_bytes(raw_bytes, mime_type, filename)
+    if ocr_text and ocr_text.strip():
+        return ExtractedContent(text=ocr_text, raw_bytes=raw_bytes)
+    return ExtractedContent(
+        text="",
+        raw_bytes=raw_bytes,
+        unexamined_reason=(
+            f"Gemini OCR returned no readable text for image '{mime_type}' "
+            "(content not examined)"
+        ),
+    )
 
 
 def extract_file_content(

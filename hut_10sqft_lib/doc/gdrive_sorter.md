@@ -28,6 +28,37 @@ scanned mail, receipts, statements, and tax forms) in a Google Drive folder:
   modifying Drive, `--max-files` batching, and automatic fallback across Gemini
   models if a rate or quota limit is hit.
 
+## Prerequisites
+
+`gdrive-sorter` connects to Google Cloud (Drive API), Google AI Studio (Gemini
+API), and optionally GitHub. Running the command locally without preparing the
+required keys, permissions, and environment variables below will fail before
+or during screening.
+
+| Requirement | Needed? | Env var / flag | Details |
+| --- | --- | --- | --- |
+| Python & `[gdrive]` package extras | Required | — | Python >= 3.9 and `hut_10sqft_lib` installed with the `[gdrive]` extra (e.g. `pip install -e "hut_10sqft_lib[gdrive]"`), which installs `google-api-python-client`, `google-auth`, `google-genai`, `pypdf`, and `PyYAML`. |
+| Google Cloud Service Account key | Required | `GDRIVE_SERVICE_ACCOUNT_KEY` | Enable the [Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com), create a Service Account JSON key (raw JSON string or path to a local `.json` file), and share `SOURCE_FOLDER_ID`, every destination folder, and `UNMATCHED_FOLDER_ID` with the Service Account email as **Editor**. See [Google Drive Service Account](#google-drive-service-account-gdrive_service_account_key). |
+| Gemini API key | Required for AI rules & OCR | `GEMINI_API_KEY` | Create an API key in [Google AI Studio — API Keys](https://aistudio.google.com/apikey). Required whenever any rule uses `llm_classifier` or `hybrid_match`, **and also required for Gemini OCR on scanned/sparse-text PDFs and images** even if all rules use `text_match`. See [Gemini API Key](#gemini-api-key-gemini_api_key). |
+| Google Drive folder IDs | Required (unmatched optional) | `SOURCE_FOLDER_ID` (`--source-folder-id`), target env vars in rules YAML, optional `UNMATCHED_FOLDER_ID` (`--unmatched-folder-id`) | Copy `<FOLDER_ID>` from `https://drive.google.com/drive/folders/<FOLDER_ID>`. Every `${ENV_VAR}` placeholder referenced by `target_folder_id` in your rules YAML must be exported. |
+| Rules YAML file | Required | `--config` | Copy and customize [`gdrive_sorter.rules.example.yaml`](../gdrive_sorter.rules.example.yaml). |
+| GitHub token | Optional | `REPORT_GITHUB_TOKEN` or `GITHUB_TOKEN` | Required only when posting the summary report via `--report-issue-url` / `REPORT_ISSUE_URL`. Must allow creating comments on the target issue. |
+
+Quick local environment setup (replace placeholders; never commit key files to
+git):
+
+```bash
+pip install -e "hut_10sqft_lib[gdrive]"
+
+export GDRIVE_SERVICE_ACCOUNT_KEY="/path/to/service-account-key.json"
+export GEMINI_API_KEY="<your-gemini-api-key>"
+export SOURCE_FOLDER_ID="<source-folder-id>"
+# Export any target folder IDs referenced by ${ENV_VAR} in your rules YAML, e.g.:
+# export ACTION_REQUIRED_FOLDER_ID="<action-required-folder-id>"
+export UNMATCHED_FOLDER_ID="<unmatched-folder-id>"  # optional
+# export REPORT_GITHUB_TOKEN="<github-token>"         # optional (only with --report-issue-url)
+```
+
 ## How to integrate
 
 `gdrive-sorter` is exposed as a console script by `hut_10sqft_lib` (or invoked via
@@ -68,8 +99,10 @@ or on a schedule (for example, via a nightly GitHub Actions workflow).
      `hybrid_match`, **and also required for Gemini OCR on scanned PDFs and
      images even when using `text_match`-only rules**)*: Generate an API key in
      [Google AI Studio — API Keys](https://aistudio.google.com/apikey) and
-     store it as a GitHub Actions **Secret**. Without this key, image
-     extraction returns empty text and scanned PDFs are not OCR'd.
+     store it as a GitHub Actions **Secret**. Without this key, images and
+     scanned/sparse-text PDFs are treated as unexamined and retained in
+     `SOURCE_FOLDER_ID` unless a rule matches their filename or any extracted
+     text.
    - `SOURCE_FOLDER_ID` / `--source-folder-id` *(required)*: Google Drive folder
      ID to scan. Copy the `<FOLDER_ID>` suffix from the folder URL in Google
      Drive (`https://drive.google.com/drive/folders/<FOLDER_ID>`) and store it
@@ -291,14 +324,17 @@ model** on your Google Cloud / AI Studio project rather than per API key.
   `SOURCE_FOLDER_ID` are never evaluated, never consume `--max-files` slots,
   and never move. Other files whose content cannot be examined (such as
   unsupported MIME types, images or image-only PDFs exceeding
-  `MAX_MULTIMODAL_BYTES`, or images/image-only PDFs run without
-  `GEMINI_API_KEY`) are skipped in place (never moved to
-  `UNMATCHED_FOLDER_ID`) and reported as `skipped: ... (content not examined)`
-  when no rule matches their filename or any extracted text.
-- **Short-text PDFs when OCR cannot run:** A PDF with fewer than 40
-  non-whitespace extracted characters may be a scan whose only text is, for
-  example, a page number. If OCR cannot run (no `GEMINI_API_KEY`, or the file
-  exceeds `MAX_MULTIMODAL_BYTES`), such a PDF is treated as unexamined and stays
-  in `SOURCE_FOLDER_ID` unless a rule matches. This deliberately also retains
-  genuinely short text PDFs, which are re-scanned on every run until a rule
-  matches, OCR becomes available, or they are moved manually.
+  `MAX_MULTIMODAL_BYTES`, images/image-only PDFs run without `GEMINI_API_KEY`,
+  or images/sparse-text PDFs whose Gemini OCR returns empty or whitespace-only
+  text) are skipped in place (never moved to `UNMATCHED_FOLDER_ID`) and
+  reported as `skipped: ... (content not examined)` when no rule matches their
+  filename or any extracted text.
+- **Short-text PDFs when OCR cannot run or returns no text:** A PDF with fewer
+  than 40 non-whitespace extracted characters may be a scan whose only text is,
+  for example, a page number. If OCR cannot run (no `GEMINI_API_KEY`, or the
+  file exceeds `MAX_MULTIMODAL_BYTES`) or Gemini OCR returns empty or
+  whitespace-only text, such a PDF is treated as unexamined and stays in
+  `SOURCE_FOLDER_ID` unless a rule matches its filename or any extracted text.
+  This deliberately also retains genuinely short text PDFs, which are
+  re-scanned on every run until a rule matches, usable OCR text is returned, or
+  they are moved manually.

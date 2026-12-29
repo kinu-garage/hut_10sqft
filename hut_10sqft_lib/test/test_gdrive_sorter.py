@@ -1936,6 +1936,188 @@ rules:
                     self.assertIn(expected_reason, by_id[file_id].reason)
                     self.assertIn("content not examined", by_id[file_id].reason)
 
+    def test_sparse_text_pdf_moves_to_unmatched_when_ocr_succeeds(self):
+        """Sparse PDFs within size limits route normally when OCR returns text."""
+        folders = self._folders()
+        folders["fld_screened"] = {"id": "fld_screened", "name": "_screened"}
+        rules = [
+            gdrive_sorter.Rule(
+                rule_id="subrule-1",
+                rule_type="text_match",
+                target_folder_id="fld_parents",
+                target_folder_name="Parent Mail",
+                report_section="other_parties",
+                patterns=["Recipient Alpha"],
+            )
+        ]
+        min_chars = gdrive_sorter.MIN_PDF_TEXT_CHARS
+        pdfs = {
+            "f_page_number": ("scan.pdf", "1"),
+            "f_below_limit": ("short.pdf", "A " * (min_chars - 1)),
+            "f_empty_ocr": ("blank_scan.pdf", "1"),
+        }
+        files = [
+            {
+                "id": file_id,
+                "name": name,
+                "mimeType": gdrive_sorter.PDF_MIME,
+                "parents": ["fld_src"],
+            }
+            for file_id, (name, _) in pdfs.items()
+        ]
+        contents = {file_id: file_id.encode() for file_id in pdfs}
+        classifier = FakeClassifier(
+            ocr_map={
+                "scan.pdf": "Unrelated routine notice.",
+                "short.pdf": "Unrelated routine notice.",
+                "blank_scan.pdf": "",
+            }
+        )
+        drive = FakeDrive(files, folders=folders, contents=contents)
+        with patch.object(
+            gdrive_sorter,
+            "extract_pdf_text",
+            side_effect=lambda data: pdfs[data.decode()][1],
+        ):
+            decisions = gdrive_sorter.process_files(
+                drive=drive,
+                classifier=classifier,
+                source_folder_id="fld_src",
+                rules=rules,
+                tax_year="2026",
+                dry_run=False,
+                unmatched_folder_id="fld_screened",
+            )
+
+        self.assertEqual(
+            drive.moves,
+            [
+                ("f_page_number", "fld_screened", ["fld_src"]),
+                ("f_below_limit", "fld_screened", ["fld_src"]),
+            ],
+        )
+        by_id = {d.file_id: d for d in decisions}
+        self.assertFalse(by_id["f_empty_ocr"].moved)
+        self.assertEqual(by_id["f_empty_ocr"].destination_folder_id, "")
+        self.assertIn("no readable text", by_id["f_empty_ocr"].reason)
+        self.assertIn("content not examined", by_id["f_empty_ocr"].reason)
+
+    def test_empty_or_whitespace_ocr_retained_for_pdf_and_image(self):
+        """Empty or whitespace-only OCR output is treated as unexamined."""
+        folders = self._folders()
+        folders["fld_screened"] = {"id": "fld_screened", "name": "_screened"}
+        rules = [
+            gdrive_sorter.Rule(
+                rule_id="subrule-1",
+                rule_type="text_match",
+                target_folder_id="fld_parents",
+                target_folder_name="Parent Mail",
+                report_section="other_parties",
+                patterns=["Recipient Alpha"],
+            )
+        ]
+        pdf_texts = {
+            "f_pdf_empty": "1",
+            "f_pdf_ws": "2",
+            "f_pdf_name_match": "1",
+            "f_pdf_sparse_match": "Recipient Alpha",
+        }
+        files = [
+            {
+                "id": "f_pdf_empty",
+                "name": "empty_scan.pdf",
+                "mimeType": gdrive_sorter.PDF_MIME,
+                "parents": ["fld_src"],
+            },
+            {
+                "id": "f_pdf_ws",
+                "name": "ws_scan.pdf",
+                "mimeType": gdrive_sorter.PDF_MIME,
+                "parents": ["fld_src"],
+            },
+            {
+                "id": "f_pdf_name_match",
+                "name": "Recipient Alpha_scan.pdf",
+                "mimeType": gdrive_sorter.PDF_MIME,
+                "parents": ["fld_src"],
+            },
+            {
+                "id": "f_pdf_sparse_match",
+                "name": "sparse_notice.pdf",
+                "mimeType": gdrive_sorter.PDF_MIME,
+                "parents": ["fld_src"],
+            },
+            {
+                "id": "f_img_empty",
+                "name": "empty_photo.png",
+                "mimeType": "image/png",
+                "parents": ["fld_src"],
+            },
+            {
+                "id": "f_img_ws",
+                "name": "ws_photo.jpg",
+                "mimeType": "image/jpeg",
+                "parents": ["fld_src"],
+            },
+            {
+                "id": "f_img_name_match",
+                "name": "Recipient Alpha_photo.png",
+                "mimeType": "image/png",
+                "parents": ["fld_src"],
+            },
+            {
+                "id": "f_img_ocr_unmatched",
+                "name": "receipt.png",
+                "mimeType": "image/png",
+                "parents": ["fld_src"],
+            },
+        ]
+        contents = {f["id"]: f["id"].encode() for f in files}
+        classifier = FakeClassifier(
+            ocr_map={
+                "empty_scan.pdf": "",
+                "ws_scan.pdf": "   \n\t ",
+                "Recipient Alpha_scan.pdf": "",
+                "sparse_notice.pdf": "",
+                "empty_photo.png": "",
+                "ws_photo.jpg": " \n\t ",
+                "Recipient Alpha_photo.png": "",
+                "receipt.png": "Unrelated receipt note.",
+            }
+        )
+        drive = FakeDrive(files, folders=folders, contents=contents)
+        with patch.object(
+            gdrive_sorter,
+            "extract_pdf_text",
+            side_effect=lambda data: pdf_texts[data.decode()],
+        ):
+            decisions = gdrive_sorter.process_files(
+                drive=drive,
+                classifier=classifier,
+                source_folder_id="fld_src",
+                rules=rules,
+                tax_year="2026",
+                dry_run=False,
+                unmatched_folder_id="fld_screened",
+            )
+
+        self.assertEqual(
+            drive.moves,
+            [
+                ("f_pdf_name_match", "fld_parents", ["fld_src"]),
+                ("f_pdf_sparse_match", "fld_parents", ["fld_src"]),
+                ("f_img_name_match", "fld_parents", ["fld_src"]),
+                ("f_img_ocr_unmatched", "fld_screened", ["fld_src"]),
+            ],
+        )
+        by_id = {d.file_id: d for d in decisions}
+        for unexamined_id in ("f_pdf_empty", "f_pdf_ws", "f_img_empty", "f_img_ws"):
+            dec = by_id[unexamined_id]
+            self.assertFalse(dec.moved)
+            self.assertEqual(dec.destination_folder_id, "")
+            self.assertIn("no readable text", dec.reason)
+            self.assertIn("content not examined", dec.reason)
+
 
 if __name__ == "__main__":
     unittest.main()
