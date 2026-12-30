@@ -14,8 +14,10 @@ import logging
 import os
 import pathlib
 import pwd
+import re
 import shlex
 import shutil
+import stat
 import tempfile
 from typing import List
 
@@ -270,7 +272,7 @@ class ShellCapableOsSetup(AbstCompSetupFactory):
 
     def setup_agent_remote_control(self):
         """
-        @summary: Configure local AI agents (Claude Code, Antigravity CLI, VS Code Antigravity) to enable remote-control by default.
+        @summary: Configure local AI agents (Claude Code, Antigravity CLI) for remote-control and clean up invalid VS Code Antigravity args.
         """
         self.setup_claude_code_remote_control()
         self.setup_antigravity_cli_remote_control()
@@ -413,34 +415,79 @@ class ShellCapableOsSetup(AbstCompSetupFactory):
             self.add_runtime_issue(e)
             self._logger.warning(f"Failed to create agy-rc wrapper at '{path_agy_rc_bin}': {e}")
 
+    _JSONC_COMMENT_RE = re.compile(r'("(?:\\.|[^"\\])*")|//[^\r\n]*|/\*.*?\*/', re.DOTALL)
+    _JSONC_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|\s+|[{}\[\]:,]|[^\s{}\[\]:,"]+|"')
+
+    @classmethod
+    def _loads_jsonc(cls, raw_text: str):
+        """
+        @summary: Parse strict JSON or VS Code JSONC (comments and valid trailing commas).
+        """
+        no_comments = cls._JSONC_COMMENT_RE.sub(lambda m: m.group(1) if m.group(1) is not None else " ", raw_text)
+        tokens = [m.group(0) for m in cls._JSONC_TOKEN_RE.finditer(no_comments)]
+        non_ws_indices = [i for i, tok in enumerate(tokens) if not tok.isspace()]
+        for pos, idx in enumerate(non_ws_indices):
+            if tokens[idx] == "," and pos > 0 and pos + 1 < len(non_ws_indices):
+                prev_tok = tokens[non_ws_indices[pos - 1]]
+                next_tok = tokens[non_ws_indices[pos + 1]]
+                # Only remove a trailing comma that follows a value token, rejecting malformed '[,]' / '{,}' / '[1,,]'.
+                if next_tok in ("]", "}") and prev_tok not in ("[", "{", ",", ":"):
+                    tokens[idx] = ""
+        return json.loads("".join(tokens))
+
     def setup_vscode_antigravity_remote_control(self):
         """
-        @summary: Configure VS Code Antigravity extension setting 'antigravity.serverArgs' to include '--remote-control'.
+        @summary: Remove incompatible '--remote-control' from VS Code 'antigravity.serverArgs' if present.
+
+        The Antigravity VS Code extension starts the backend via 'agy --hub', which rejects '--remote-control'.
         """
         path_user_home = getattr(self, "_user_home_dir", os.path.expanduser("~"))
         path_vscode_dir = os.path.join(path_user_home, ".config", "Code", "User")
         path_vscode_settings = os.path.join(path_vscode_dir, "settings.json")
         try:
-            if os.path.exists(path_vscode_dir):
-                vscode_settings = {}
-                if os.path.exists(path_vscode_settings):
-                    with open(path_vscode_settings, "r", encoding="utf-8") as fh:
+            if os.path.exists(path_vscode_settings):
+                with open(path_vscode_settings, "r", encoding="utf-8") as fh:
+                    try:
+                        vscode_settings = self._loads_jsonc(fh.read())
+                    except json.JSONDecodeError as jde:
+                        self._logger.warning(f"Preserving malformed VS Code settings at '{path_vscode_settings}': {jde}")
+                        vscode_settings = None
+                if isinstance(vscode_settings, dict):
+                    server_args = vscode_settings.get("antigravity.serverArgs")
+                    if isinstance(server_args, list) and "--remote-control" in server_args:
+                        filtered_args = [arg for arg in server_args if arg != "--remote-control"]
+                        if filtered_args:
+                            vscode_settings["antigravity.serverArgs"] = filtered_args
+                        else:
+                            vscode_settings.pop("antigravity.serverArgs", None)
+                        target_path = os.path.realpath(path_vscode_settings)
+                        target_mode = stat.S_IMODE(os.stat(target_path).st_mode)
+                        temp_file = tempfile.NamedTemporaryFile(
+                            dir=os.path.dirname(target_path),
+                            prefix="settings.",
+                            suffix=".tmp",
+                            mode="w",
+                            encoding="utf-8",
+                            delete=False,
+                        )
+                        temp_path = temp_file.name
                         try:
-                            vscode_settings = json.load(fh)
-                        except json.JSONDecodeError as jde:
-                            self._logger.warning(f"Preserving malformed VS Code settings at '{path_vscode_settings}': {jde}")
-                            vscode_settings = None
-                if vscode_settings is not None:
-                    server_args = vscode_settings.get("antigravity.serverArgs", [])
-                    if "--remote-control" not in server_args:
-                        server_args.append("--remote-control")
-                        vscode_settings["antigravity.serverArgs"] = server_args
-                        with open(path_vscode_settings, "w", encoding="utf-8") as fh:
-                            json.dump(vscode_settings, fh, indent=4)
-                        self._logger.info(f"Configured 'antigravity.serverArgs: [\"--remote-control\"]' in '{path_vscode_settings}'.")
+                            with temp_file as fh:
+                                json.dump(vscode_settings, fh, indent=4)
+                            os.chmod(temp_path, target_mode)
+                            os.replace(temp_path, target_path)
+                            self._logger.info(
+                                f"Removed incompatible '--remote-control' from 'antigravity.serverArgs' in '{path_vscode_settings}'."
+                            )
+                        finally:
+                            if os.path.lexists(temp_path):
+                                try:
+                                    os.remove(temp_path)
+                                except OSError:
+                                    pass
         except Exception as e:
             self.add_runtime_issue(e)
-            self._logger.warning(f"Failed to configure VS Code Antigravity settings at '{path_vscode_settings}': {e}")
+            self._logger.warning(f"Failed to clean up VS Code Antigravity settings at '{path_vscode_settings}': {e}")
 
     def _setup_git_config_local(self):
         return "dot_gitconfig_local"

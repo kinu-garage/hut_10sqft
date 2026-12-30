@@ -1410,9 +1410,97 @@ def test_setup_agent_remote_control(tmp_path, monkeypatch):
     assert agy_rc_bin.is_symlink()
     assert target_custom.read_text(encoding="utf-8") == "#!/bin/sh\necho custom\n"
 
-    # 4. Antigravity extension serverArgs in VS Code settings.json
+    # 4. Antigravity extension serverArgs in VS Code settings.json: must NOT inject '--remote-control'
     data_vscode = json.loads(vscode_settings.read_text(encoding="utf-8"))
-    assert "--remote-control" in data_vscode.get("antigravity.serverArgs", [])
+    assert "--remote-control" not in data_vscode.get("antigravity.serverArgs", [])
+    assert data_vscode.get("editor.fontSize") == 14
+
+    # Verify legacy '--remote-control' is removed while preserving other serverArgs and settings
+    vscode_settings.write_text(
+        json.dumps({"editor.fontSize": 14, "antigravity.serverArgs": ["--remote-control", "--log-file=/tmp/agy.log"]}),
+        encoding="utf-8",
+    )
+    setup.setup_vscode_antigravity_remote_control()
+    data_vscode_preserved = json.loads(vscode_settings.read_text(encoding="utf-8"))
+    assert data_vscode_preserved.get("antigravity.serverArgs") == ["--log-file=/tmp/agy.log"]
+    assert data_vscode_preserved.get("editor.fontSize") == 14
+
+    # Verify 'antigravity.serverArgs' key is removed entirely if '--remote-control' was the only entry
+    vscode_settings.write_text(
+        json.dumps({"editor.fontSize": 14, "antigravity.serverArgs": ["--remote-control"]}),
+        encoding="utf-8",
+    )
+    setup.setup_vscode_antigravity_remote_control()
+    data_vscode_cleaned = json.loads(vscode_settings.read_text(encoding="utf-8"))
+    assert "antigravity.serverArgs" not in data_vscode_cleaned
+    assert data_vscode_cleaned.get("editor.fontSize") == 14
+
+    # Verify JSONC (line/block comments + trailing commas + comment-like strings) is cleaned
+    jsonc_content = (
+        "{\n"
+        "  // VS Code comment\n"
+        '  "editor.fontSize": 14,\n'
+        '  "custom.url": "https://example.com/a, ] /* keep */",\n'
+        "  /* Block comment */\n"
+        '  "antigravity.serverArgs": [\n'
+        '    "--remote-control",\n'
+        '    "--log-file=/tmp/agy.log",\n'
+        "  ],\n"
+        "}\n"
+    )
+    vscode_settings.write_text(jsonc_content, encoding="utf-8")
+    setup.setup_vscode_antigravity_remote_control()
+    data_jsonc = json.loads(vscode_settings.read_text(encoding="utf-8"))
+    assert data_jsonc.get("antigravity.serverArgs") == ["--log-file=/tmp/agy.log"]
+    assert data_jsonc.get("custom.url") == "https://example.com/a, ] /* keep */"
+    assert data_jsonc.get("editor.fontSize") == 14
+
+    # Verify malformed VS Code settings.json is preserved unchanged (including '[,]', '{,}', and '[1,,]')
+    for malformed_content in (
+        '{\n  // broken\n  "antigravity.serverArgs": ["--remote-control"\n',
+        '{"antigravity.serverArgs": ["--remote-control"], "other": [,]}\n',
+        '{"antigravity.serverArgs": ["--remote-control"], "other": {,}}\n',
+        '{"antigravity.serverArgs": ["--remote-control"], "other": [1,,]}\n',
+    ):
+        vscode_settings.write_text(malformed_content, encoding="utf-8")
+        setup.setup_vscode_antigravity_remote_control()
+        assert vscode_settings.read_text(encoding="utf-8") == malformed_content
+
+    # Verify empty array '[]' and single-element trailing comma '[1,]' remain valid JSONC
+    valid_jsonc_arrays = (
+        '{"antigravity.serverArgs": ["--remote-control"], "empty": [], "nums": [1,],}\n'
+    )
+    vscode_settings.write_text(valid_jsonc_arrays, encoding="utf-8")
+    setup.setup_vscode_antigravity_remote_control()
+    data_arrays = json.loads(vscode_settings.read_text(encoding="utf-8"))
+    assert "antigravity.serverArgs" not in data_arrays
+    assert data_arrays.get("empty") == []
+    assert data_arrays.get("nums") == [1]
+
+    # Verify symlinked settings.json remains a symlink and target permissions are preserved
+    real_vscode_settings = home_dir / "dotfiles_settings.json"
+    real_vscode_settings.write_text(
+        json.dumps({"editor.fontSize": 14, "antigravity.serverArgs": ["--remote-control"]}),
+        encoding="utf-8",
+    )
+    os.chmod(str(real_vscode_settings), 0o640)
+    vscode_settings.unlink()
+    vscode_settings.symlink_to(real_vscode_settings)
+    setup.setup_vscode_antigravity_remote_control()
+    assert vscode_settings.is_symlink()
+    assert (os.stat(str(real_vscode_settings)).st_mode & 0o777) == 0o640
+    assert "antigravity.serverArgs" not in json.loads(real_vscode_settings.read_text(encoding="utf-8"))
+
+    # Verify failed serialization leaves original settings.json intact and cleans temp files
+    original_content = json.dumps({"editor.fontSize": 14, "antigravity.serverArgs": ["--remote-control"]})
+    real_vscode_settings.write_text(original_content, encoding="utf-8")
+    def fail_dump(*args, **kwargs):
+        raise OSError("simulated disk full")
+    with monkeypatch.context() as mp:
+        mp.setattr(json, "dump", fail_dump)
+        setup.setup_vscode_antigravity_remote_control()
+    assert real_vscode_settings.read_text(encoding="utf-8") == original_content
+    assert list(home_dir.glob("settings.*.tmp")) == []
 
     # 5. Verify malformed Claude settings.json is preserved and not overwritten
     path_claude_settings.write_text("{malformed json content: [", encoding="utf-8")

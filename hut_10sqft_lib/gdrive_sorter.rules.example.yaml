@@ -1,0 +1,46 @@
+# Example rules configuration for hut_10sqft_lib.gdrive_sorter.
+# Copy this file to your private repository and supply real folder IDs via
+# environment variables or GitHub Actions Repository Variables.
+
+rules:
+  - id: rule-1
+    type: llm_classifier
+    report_section: action_required
+    target_folder_id: "${ACTION_REQUIRED_FOLDER_ID}"
+    target_folder_name: "Action Required"
+    prompt: >
+      Determine whether this document represents mail or correspondence that
+      likely requires an action to be taken (for example: a bill due, a response
+      needed, a renewal notice, or a signature/follow-up required). Return
+      match=true only when action is likely required.
+
+  - id: subrule-1
+    type: text_match
+    report_section: other_parties
+    target_folder_id: "${OTHER_PARTY_FOLDER_ID}"
+    target_folder_name: "Other Party Mail"
+    patterns:
+      - "Example Recipient One"
+      - "Example Recipient Two"
+
+  - id: subrule-2
+    type: text_match
+    report_section: filed
+    target_folder_id: "${FINANCIAL_FOLDER_ID}"
+    target_folder_name: "Financial"
+    patterns:
+      - "Example Brokerage"
+
+  - id: subrule-3
+    type: hybrid_match
+    report_section: filed
+    target_folder_id: "${TAX_ROOT_FOLDER_ID}"
+    target_folder_name: "Taxation"
+    subfolder_mode: current_year
+    regex_patterns:
+      - "(?<![a-z0-9])form[-_ ]?1095(?:[-_ ]?[abc])?(?![a-z0-9])"
+      - "(?<![a-z0-9])(?:form[-_ ]?)?(?:w-?2|1099(?:[-_ ]?[a-z]+)?|1098(?:[-_ ]?[a-z]+)?|1040)(?![a-z0-9])"
+    prompt: >
+      Determine whether this document is typically used for tax preparation or
+      filing (such as W-2, 1099, 1098, 1095-A/B/C, tax return, or annual tax
+      statement).
