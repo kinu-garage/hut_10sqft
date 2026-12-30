@@ -5,7 +5,7 @@ package_name = 'hut_10sqft_lib'
 setup(
  name=package_name,
  version='0.4.0',
- packages=[package_name],
+ packages=find_packages(exclude=['test']),
  data_files=[
      ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
      ('share/' + package_name, ['package.xml']),

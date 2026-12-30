@@ -125,7 +125,7 @@ def parse_ical_vevents(ics_text: str, cal_name: str = "") -> List[Dict[str, Any]
     for line in lines:
         upper_line = line.upper()
         if upper_line == "BEGIN:VEVENT":
-            cur = {"cal_name": cal_name, "_exdates": []}
+            cur = {"cal_name": cal_name, "_exdates": [], "_attendees": []}
             depth = 1
         elif upper_line.startswith("BEGIN:") and cur is not None:
             depth += 1
@@ -136,11 +136,16 @@ def parse_ical_vevents(ics_text: str, cal_name: str = "") -> List[Dict[str, Any]
                 cur = None
                 depth = 0
         elif cur is not None and depth == 1 and ":" in line:
-            k, v = line.split(":", 1)
+            prop = _split_ical_property(line)
+            if prop is None:
+                continue
+            k, v = prop
             k_upper = k.upper()
             k_clean = k_upper.split(";")[0]
             if k_clean == "EXDATE":
                 cur["_exdates"].append((k, v))
+            elif k_clean == "ATTENDEE":
+                cur["_attendees"].append(line)
             else:
                 cur[k_upper] = v
                 if k_clean not in cur:
@@ -427,12 +432,15 @@ def extract_occurrences_in_window(
                 occurrences.append(
                     {
                         "cal_name": ev.get("cal_name", ""),
+                        "uid": uid,
                         "summary": summary,
                         "start": occ_tz,
                         "end": occ_end,
                         "is_all_day": is_all_day,
                         "multi_day": duration > timedelta(days=1),
                         "description": ev.get("DESCRIPTION", ""),
+                        "location": _unescape_ical_text(ev.get("LOCATION", "")).strip(),
+                        "attendees": list(ev.get("_attendees", [])),
                     }
                 )
         else:
@@ -450,12 +458,15 @@ def extract_occurrences_in_window(
                     occurrences.append(
                         {
                             "cal_name": ev.get("cal_name", ""),
+                            "uid": uid,
                             "summary": summary,
                             "start": start_dt,
                             "end": start_dt + duration,
                             "is_all_day": is_all_day,
                             "multi_day": duration > timedelta(days=1),
                             "description": ev.get("DESCRIPTION", ""),
+                            "location": _unescape_ical_text(ev.get("LOCATION", "")).strip(),
+                            "attendees": list(ev.get("_attendees", [])),
                         }
                     )
 
