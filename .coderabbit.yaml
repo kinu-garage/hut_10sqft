@@ -5,7 +5,10 @@ enable_free_tier: true
 
 reviews:
   profile: "chill"
-  request_changes_workflow: true
+  # Request changes for blocking findings and automatically approve on GitHub
+  # once required threads are resolved and the latest commit is reviewed.
+  auto_approvals:
+    enabled: true
   high_level_summary: true
   poem: false
   review_status: true
