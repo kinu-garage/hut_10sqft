@@ -227,6 +227,37 @@ def _parse_person_spec(entry: dict[str, Any], index: int) -> PersonSpec:
     return PersonSpec(person_id=person_id, aliases=aliases, color=color, display_name=display_name)
 
 
+_TRUE_BOOL_STRINGS = frozenset({"true", "1", "yes", "on"})
+_FALSE_BOOL_STRINGS = frozenset({"false", "0", "no", "off"})
+
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """YAML SafeLoader that rejects duplicate explicit mapping keys."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        mapping: dict[Any, Any] = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if key in mapping:
+                raise ConfigError(f"Duplicate YAML mapping key: {key!r}")
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
+
+
+def _parse_bool(value: Any, field_name: str, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in _TRUE_BOOL_STRINGS:
+            return True
+        if lowered in _FALSE_BOOL_STRINGS:
+            return False
+    raise ConfigError(f"'{field_name}' must be a boolean, got {value!r}")
+
+
 def _parse_fetch_config(raw: dict[str, Any] | None) -> FetchConfig:
     data = raw or {}
     if not isinstance(data, dict):
@@ -235,8 +266,8 @@ def _parse_fetch_config(raw: dict[str, Any] | None) -> FetchConfig:
     # Validate timezone immediately.
     ZoneInfo(tz_name)
     return FetchConfig(
-        include_sub_issues=bool(data.get("include_sub_issues", True)),
-        include_timeline_refs=bool(data.get("include_timeline_refs", True)),
+        include_sub_issues=_parse_bool(data.get("include_sub_issues"), "fetch.include_sub_issues", True),
+        include_timeline_refs=_parse_bool(data.get("include_timeline_refs"), "fetch.include_timeline_refs", True),
         exclude_title_patterns=tuple(str(p) for p in data.get("exclude_title_patterns", [])),
         exclude_body_patterns=tuple(str(p) for p in data.get("exclude_body_patterns", [])),
         dedup_window_days=max(0, int(data.get("dedup_window_days", 2))),
@@ -289,7 +320,7 @@ def load_config(path: str | Path) -> SummaryConfig:
     if not cfg_path.is_file():
         raise ConfigError(f"Configuration file not found: {cfg_path}")
     with cfg_path.open("r", encoding="utf-8") as fh:
-        raw = yaml.safe_load(fh)
+        raw = yaml.load(fh, Loader=_UniqueKeySafeLoader)
     if not isinstance(raw, dict):
         raise ConfigError(f"Configuration must be a YAML mapping: {cfg_path}")
     data = _expand_env_value(raw)
@@ -708,15 +739,29 @@ def _clean_summary_text(text: str, max_len: int = 120) -> str:
     return collapsed[: max_len - 3].rstrip() + "..."
 
 
+def _mask_spans(text: str, spans: Sequence[tuple[int, int]]) -> str:
+    if not spans:
+        return text
+    chars = list(text)
+    for start, end in spans:
+        for idx in range(start, end):
+            chars[idx] = " "
+    return "".join(chars)
+
+
 def _collect_mentioned_issue_refs(comments: Sequence[dict[str, Any]], parent_repo: str) -> set[tuple[str, int]]:
     mentioned: set[tuple[str, int]] = set()
     for comment in comments:
         body = comment.get("body") or ""
-        for repo, num in _ISSUE_URL_REF_RE.findall(body):
-            mentioned.add((repo, int(num)))
-        for repo, num in _ISSUE_REPO_REF_RE.findall(body):
-            mentioned.add((repo, int(num)))
-        for num in _ISSUE_SHORT_REF_RE.findall(body):
+        masked_spans: list[tuple[int, int]] = []
+        for match in _ISSUE_URL_REF_RE.finditer(body):
+            mentioned.add((match.group(1), int(match.group(2))))
+            masked_spans.append(match.span())
+        for match in _ISSUE_REPO_REF_RE.finditer(body):
+            mentioned.add((match.group(1), int(match.group(2))))
+            masked_spans.append(match.span())
+        masked_body = _mask_spans(body, masked_spans)
+        for num in _ISSUE_SHORT_REF_RE.findall(masked_body):
             mentioned.add((parent_repo, int(num)))
     return mentioned
 
@@ -778,6 +823,7 @@ def _extract_comment_candidates(
         if ev_date is None:
             continue
         ref = f"#{issue_num}-c{idx}"
+        parent_ref = (str(bundle["repo"]), int(issue_num))
         for person_id in people:
             candidates.append({
                 "year": year,
@@ -788,6 +834,7 @@ def _extract_comment_candidates(
                 "summary": _clean_summary_text(body),
                 "source_ref": ref,
                 "_origin": "parent_comment",
+                "_parent_ref": parent_ref,
             })
     return candidates
 
@@ -855,15 +902,23 @@ def _extract_linked_candidates(
 def _can_merge_followup(
     prev: dict[str, Any],
     row: dict[str, Any],
-    origin: str | None,
     window_days: int,
 ) -> bool:
-    if window_days <= 0 or origin != "parent_comment" or prev.get("_origin") != "parent_comment":
+    if window_days <= 0:
         return False
     if prev["year"] != row["year"] or prev["person"] != row["person"]:
         return False
+    if prev.get("_parent_ref") != row.get("_parent_ref"):
+        return False
     day_gap = (date.fromisoformat(row["date"]) - date.fromisoformat(prev["date"])).days
     return day_gap <= window_days
+
+
+def _finalize_collapsed_event(row: dict[str, Any]) -> dict[str, Any]:
+    cleaned = {k: v for k, v in row.items() if not k.startswith("_")}
+    if "_source_refs" in row:
+        cleaned["source_ref"] = "/".join(row["_source_refs"])
+    return cleaned
 
 
 def _collapse_followup_events(
@@ -875,15 +930,23 @@ def _collapse_followup_events(
         return []
     ordered = sorted(candidates, key=lambda r: (r["year"], r["person"], r["date"], r["source_ref"]))
     merged: list[dict[str, Any]] = []
+    last_comment: dict[tuple[int, str, Any], dict[str, Any]] = {}
     for item in ordered:
-        origin = item.get("_origin")
-        if merged and _can_merge_followup(merged[-1], item, origin, window_days):
-            if item["source_ref"] not in merged[-1]["source_ref"]:
-                merged[-1]["source_ref"] = f"{merged[-1]['source_ref']}/{item['source_ref']}"
+        if item.get("_origin") != "parent_comment":
+            merged.append(dict(item))
             continue
-        merged.append(dict(item))
+        key = (item["year"], item["person"], item.get("_parent_ref"))
+        prev = last_comment.get(key)
+        if prev is not None and _can_merge_followup(prev, item, window_days):
+            if item["source_ref"] not in prev["_source_refs"]:
+                prev["_source_refs"].append(item["source_ref"])
+            continue
+        row = dict(item)
+        row["_source_refs"] = [item["source_ref"]]
+        merged.append(row)
+        last_comment[key] = row
 
-    cleaned = [{k: v for k, v in r.items() if k != "_origin"} for r in merged]
+    cleaned = [_finalize_collapsed_event(r) for r in merged]
     return sorted(cleaned, key=lambda r: (r["year"], r["month"], r["date"], r["person"], r["source_ref"]))
 
 
@@ -1374,7 +1437,8 @@ def _append_chart_images(
 ) -> None:
     for key, alt in items:
         if key in charts:
-            lines.extend([f"![{alt}]({prefix}/{charts[key].name})", ""])
+            link = f"{prefix}/{charts[key].name}" if prefix else charts[key].name
+            lines.extend([f"![{alt}]({link})", ""])
 
 
 def _format_category_section(agg: dict[str, Any], years: Sequence[int]) -> list[str]:
@@ -1529,20 +1593,32 @@ def _cmd_fetch(args: argparse.Namespace, config: SummaryConfig) -> list[dict[str
     return events
 
 
+def _compute_relative_chart_prefix(out_dir: str | Path, markdown_out: str | Path | None) -> str:
+    base_dir = Path(markdown_out).resolve().parent if markdown_out else Path.cwd().resolve()
+    rel = Path(os.path.relpath(Path(out_dir).resolve(), base_dir)).as_posix()
+    return "" if rel == "." else rel
+
+
 def _cmd_render(args: argparse.Namespace, config: SummaryConfig, events: Sequence[dict[str, Any]]) -> None:
     agg = aggregate_events(events, config)
     chart_paths: dict[str, Path] = {}
     if not args.no_charts:
         chart_paths = generate_charts(agg, config, args.out_dir)
         LOGGER.info("Generated %d charts in %s", len(chart_paths), args.out_dir)
-    md_content = render_markdown_summary(agg, config, chart_paths=chart_paths)
+    local_prefix = _compute_relative_chart_prefix(args.out_dir, args.markdown_out)
+    md_content = render_markdown_summary(
+        agg, config, chart_paths=chart_paths, relative_chart_prefix=local_prefix
+    )
     if args.markdown_out:
         md_path = Path(args.markdown_out)
         md_path.parent.mkdir(parents=True, exist_ok=True)
         md_path.write_text(md_content, encoding="utf-8")
         LOGGER.info("Wrote Markdown summary to %s", md_path)
     if args.bundle_out:
-        bundle_path = create_portable_bundle(md_content, chart_paths, args.bundle_out)
+        bundle_md = render_markdown_summary(
+            agg, config, chart_paths=chart_paths, relative_chart_prefix="charts"
+        )
+        bundle_path = create_portable_bundle(bundle_md, chart_paths, args.bundle_out)
         LOGGER.info("Wrote portable bundle to %s", bundle_path)
     if not args.markdown_out and not args.bundle_out:
         sys.stdout.write(md_content)

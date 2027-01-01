@@ -18,12 +18,15 @@ from __future__ import annotations
 
 import builtins
 import importlib.util
+import io
 import json
 from pathlib import Path
+import subprocess
 import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
+import urllib.error
 
 import yaml
 
@@ -364,6 +367,209 @@ class TestIssueLogSummary(unittest.TestCase):
                 ])
                 self.assertEqual(rc_run, 0)
                 self.assertTrue((tmp_path / "run.md").is_file())
+
+    def test_load_config_boolean_strings_and_duplicate_yaml_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            data = _sample_config_dict()
+            data["fetch"]["include_sub_issues"] = "${SUB_FLAG}"
+            data["fetch"]["include_timeline_refs"] = "${TL_FLAG}"
+            cfg_path = self._write_config(tmp_path, data)
+
+            with patch.dict("os.environ", {"SUB_FLAG": "false", "TL_FLAG": "0"}):
+                cfg = mod.load_config(cfg_path)
+            self.assertFalse(cfg.fetch.include_sub_issues)
+            self.assertFalse(cfg.fetch.include_timeline_refs)
+
+            with patch.dict("os.environ", {"SUB_FLAG": "true", "TL_FLAG": "yes"}):
+                cfg = mod.load_config(cfg_path)
+            self.assertTrue(cfg.fetch.include_sub_issues)
+            self.assertTrue(cfg.fetch.include_timeline_refs)
+
+            with patch.dict("os.environ", {"SUB_FLAG": "maybe", "TL_FLAG": "true"}):
+                with self.assertRaises(mod.ConfigError):
+                    mod.load_config(cfg_path)
+
+            dup_path = tmp_path / "dup.yaml"
+            dup_path.write_text(
+                "title: Dup\n"
+                "tickets:\n  - year: 2024\n    repo: org/r\n    issue: 1\n"
+                "tickets:\n  - year: 2025\n    repo: org/r\n    issue: 2\n"
+                "people:\n  - id: A\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(mod.ConfigError):
+                mod.load_config(dup_path)
+
+    def test_qualified_reference_masking_in_shorthand_scan(self) -> None:
+        comments = [{"body": "Related to org/other-#50 and https://github.com/org/alt/issues/60"}]
+        mentioned = mod._collect_mentioned_issue_refs(comments, "org/parent")
+        self.assertNotIn(("org/parent", 50), mentioned)
+        self.assertNotIn(("org/parent", 60), mentioned)
+        self.assertIn(("org/other-", 50), mentioned)
+        self.assertIn(("org/alt", 60), mentioned)
+
+        mixed = [{"body": "See org/other-#50 and local #70"}]
+        mentioned_mixed = mod._collect_mentioned_issue_refs(mixed, "org/parent")
+        self.assertNotIn(("org/parent", 50), mentioned_mixed)
+        self.assertIn(("org/parent", 70), mentioned_mixed)
+
+    def test_followup_collapsing_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = _sample_config_dict()
+            data["tickets"] = [
+                {"year": 2024, "repo": "org/parent", "issue": 101},
+                {"year": 2024, "repo": "org/other", "issue": 202},
+            ]
+            cfg = mod.load_config(self._write_config(Path(tmp), data))
+
+        # 1. Two parent tickets in the same year do not merge comments.
+        b1 = {
+            "year": 2024, "repo": "org/parent", "issue_number": 101,
+            "issue": {"body": "", "created_at": "2024-01-01T00:00:00Z"},
+            "comments": [{"body": "Alice note", "created_at": "2024-02-10T15:00:00Z"}],
+            "linked_issues": [],
+        }
+        b2 = {
+            "year": 2024, "repo": "org/other", "issue_number": 202,
+            "issue": {"body": "", "created_at": "2024-01-01T00:00:00Z"},
+            "comments": [{"body": "Alice note", "created_at": "2024-02-10T16:00:00Z"}],
+            "linked_issues": [],
+        }
+        events_multi = mod.extract_events([b1, b2], cfg)
+        self.assertEqual(len(events_multi), 2)
+        self.assertEqual({e["source_ref"] for e in events_multi}, {"#101-c1", "#202-c1"})
+
+        # 2. Intervening linked issue does not interrupt comment collapsing.
+        b_interleaved = {
+            "year": 2024, "repo": "org/parent", "issue_number": 101,
+            "issue": {"body": "", "created_at": "2024-01-01T00:00:00Z"},
+            "comments": [
+                {"body": "Alice start", "created_at": "2024-02-10T15:00:00Z"},
+                {"body": "Alice follow-up", "created_at": "2024-02-11T15:00:00Z"},
+            ],
+            "linked_issues": [
+                {
+                    "repo": "org/parent", "number": 300, "link_type": "sub_issue",
+                    "issue": {"title": "Alice linked", "body": "", "created_at": "2024-02-10T18:00:00Z"},
+                }
+            ],
+        }
+        events_interleaved = mod.extract_events([b_interleaved], cfg)
+        self.assertEqual(len(events_interleaved), 2)
+        refs = {e["source_ref"] for e in events_interleaved}
+        self.assertIn("#101-c1/#101-c2", refs)
+        self.assertIn("#300 (sub_issue)", refs)
+
+        # 3. Complete source_ref comparison keeps both #101-c10 and #101-c1.
+        comments_ten = [
+            {"body": "2024-05-02 Alice c1", "created_at": "2024-05-02T12:00:00Z"}
+        ] + [
+            {"body": "skip", "created_at": "2024-05-02T12:00:00Z"} for _ in range(8)
+        ] + [
+            {"body": "2024-05-01 Alice c10", "created_at": "2024-05-03T12:00:00Z"}
+        ]
+        b_ten = {
+            "year": 2024, "repo": "org/parent", "issue_number": 101,
+            "issue": {"body": "", "created_at": "2024-01-01T00:00:00Z"},
+            "comments": comments_ten,
+            "linked_issues": [],
+        }
+        events_ten = mod.extract_events([b_ten], cfg)
+        self.assertEqual(len(events_ten), 1)
+        self.assertEqual(events_ten[0]["source_ref"], "#101-c10/#101-c1")
+
+    def test_render_uses_relative_chart_links_and_bundle_charts_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg_path = self._write_config(tmp_path)
+            csv_path = mod.write_events_csv(
+                [{
+                    "year": 2024, "month": 1, "date": "2024-01-02",
+                    "person": "A", "category": "Cold", "summary": "s", "source_ref": "#1",
+                }],
+                tmp_path / "events.csv",
+            )
+            images_dir = tmp_path / "images"
+            images_dir.mkdir()
+            fake_png = images_dir / "2024_per_person.png"
+            fake_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+            md_out = tmp_path / "reports" / "summary.md"
+            bundle_out = tmp_path / "bundle.tar.gz"
+
+            with patch.object(mod, "generate_charts", return_value={"2024_per_person": fake_png}):
+                rc = mod.main([
+                    "render", "--config", str(cfg_path), "--csv", str(csv_path),
+                    "--out-dir", str(images_dir),
+                    "--markdown-out", str(md_out),
+                    "--bundle-out", str(bundle_out),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertIn("(../images/2024_per_person.png)", md_out.read_text(encoding="utf-8"))
+            with tarfile.open(bundle_out, "r:gz") as tar:
+                bundled_md = tar.extractfile("summary.md").read().decode("utf-8")
+            self.assertIn("(charts/2024_per_person.png)", bundled_md)
+
+    def test_urllib_and_gh_transports(self) -> None:
+        class _FakeResp:
+            def __init__(self, payload, headers=None):
+                self._payload = json.dumps(payload).encode("utf-8")
+                self.headers = headers or {}
+
+            def read(self):
+                return self._payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        # Urllib pagination + transient 503 retry + 404 propagation
+        urllib_client = mod.create_default_github_client(token="synthetic-token")
+        page1_headers = {
+            "Link": '<https://api.github.com/repos/org/r/issues/1/comments?page=2>; rel="next"'
+        }
+        err_503 = urllib.error.HTTPError(
+            "https://api.github.com/repos/org/r/issues/1", 503, "Service Unavailable", {}, io.BytesIO(b"busy")
+        )
+        err_404 = urllib.error.HTTPError(
+            "https://api.github.com/repos/org/r/issues/2", 404, "Not Found", {}, io.BytesIO(b"missing")
+        )
+        with patch.object(
+            mod.urllib.request,
+            "urlopen",
+            side_effect=[
+                err_503,
+                _FakeResp([{"id": 1}], headers=page1_headers),
+                _FakeResp([{"id": 2}]),
+                err_404,
+            ],
+        ), patch.object(mod.time, "sleep") as mock_sleep:
+            comments = urllib_client.list_issue_comments("org/r", 1)
+            self.assertEqual([c["id"] for c in comments], [1, 2])
+            mock_sleep.assert_called_once()
+            with self.assertRaises(mod.GitHubApiError) as ctx_urllib:
+                urllib_client.get_issue("org/r", 2)
+            self.assertEqual(ctx_urllib.exception.status_code, 404)
+
+        # Gh CLI slurped-page decoding + HTTP error status propagation
+        with patch.dict("os.environ", {}, clear=True), patch.object(
+            mod.shutil, "which", return_value="/usr/bin/gh"
+        ):
+            gh_client = mod.create_default_github_client()
+        ok_proc = subprocess.CompletedProcess(
+            args=["gh"], returncode=0, stdout=json.dumps([[{"id": 10}], [{"id": 20}]]), stderr=""
+        )
+        fail_proc = subprocess.CompletedProcess(
+            args=["gh"], returncode=1, stdout="", stderr="gh: Not Found (HTTP 404)"
+        )
+        with patch.object(mod.subprocess, "run", side_effect=[ok_proc, fail_proc]):
+            gh_comments = gh_client.list_issue_comments("org/r", 1)
+            self.assertEqual([c["id"] for c in gh_comments], [10, 20])
+            with self.assertRaises(mod.GitHubApiError) as ctx_gh:
+                gh_client.get_issue("org/r", 2)
+            self.assertEqual(ctx_gh.exception.status_code, 404)
 
 
 if __name__ == "__main__":
