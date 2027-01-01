@@ -1,0 +1,64 @@
+# Example configuration for hut_10sqft_lib.issue_log_summary.
+# Copy this file to your private repository and replace the placeholder repos,
+# issue numbers, and person aliases with real values.
+
+title: "Annual Event Log Summary (2024-2026)"
+metric_label: "Logged Events"
+
+# Each ticket entry may specify either {year, repo, issue} or {year, url}.
+# String values support ${ENV_VAR} expansion.
+tickets:
+  - year: 2024
+    repo: "example-org/example-health-log"
+    issue: 101
+  - year: 2025
+    repo: "example-org/example-health-log"
+    issue: 202
+  - year: 2026
+    url: "https://github.com/example-org/example-health-log/issues/303"
+
+# Person legend and alias matching rules.
+# Canonical 'id' appears on chart axes and legends.
+people:
+  - id: "A"
+    display_name: "Alice"
+    color: "#4285F4"
+    aliases:
+      - "Alice"
+      - "@alice"
+  - id: "B"
+    display_name: "Bob"
+    color: "#EA4335"
+    aliases:
+      - "Bob"
+      - "@bob"
+  - id: "C"
+    display_name: "Charlie"
+    color: "#34A853"
+    aliases:
+      - "Charlie"
+      - "@charlie"
+
+fetch:
+  include_sub_issues: true
+  include_timeline_refs: true
+  timezone: "UTC"
+  dedup_window_days: 2
+  exclude_title_patterns:
+    - "annual checkup"
+    - "vaccine"
+  exclude_body_patterns: []
+
+# Optional historical totals displayed in the Markdown summary table.
+baselines:
+  2022: 120
+  2023: 95
+
+charts:
+  dpi: 200
+  year_colors:
+    2024: "#4E79A7"
+    2025: "#59A14F"
+    2026: "#F28E2B"
+  y_max_person_pad: 4
+  y_max_month_pad: 3
