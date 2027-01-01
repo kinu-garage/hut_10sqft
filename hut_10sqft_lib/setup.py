@@ -24,9 +24,14 @@ setup(
  entry_points={
   'console_scripts': [
    'gdrive-sorter = hut_10sqft_lib.gdrive_sorter:main',
+   'issue-log-summary = hut_10sqft_lib.issue_log_summary:main',
   ],
  },
  extras_require={
+  'charts': [
+   'matplotlib>=3.6.0',
+   'numpy>=1.24.0',
+  ],
   'gdrive': [
    'google-api-python-client>=2.150.0,<3.0.0',
    'google-auth>=2.35.0,<3.0.0',

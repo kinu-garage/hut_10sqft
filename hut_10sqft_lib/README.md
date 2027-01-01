@@ -39,3 +39,14 @@ Key points:
 
 For full details on credentials, rate limits, quotas, and caveats (including
 Google Drive shortcuts), see [doc/gdrive_sorter.md](doc/gdrive_sorter.md).
+
+## GitHub Issue Log Summary
+
+`hut_10sqft_lib.issue_log_summary` (`issue-log-summary`) fetches multi-year
+GitHub tracking issues (including cross-repo `sub_issues` and timeline
+cross-references), extracts normalized CSV logs, and generates 2D/3D PNG charts,
+Markdown reports, and portable `.tar.gz` bundles from a YAML configuration.
+
+Install the optional `[charts]` extra to render PNG charts, and keep real
+ticket references and person aliases in a separate private configuration file.
+See [doc/issue_log_summary.md](doc/issue_log_summary.md) for usage details.
